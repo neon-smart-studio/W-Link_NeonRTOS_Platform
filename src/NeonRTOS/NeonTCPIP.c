@@ -23,7 +23,7 @@
 #include "NeonRTOS.h"
 
 // 定義網絡任務的相關屬性
-#define NEON_TCPIP_TASK_STACK_SIZE 2048
+#define NEON_TCPIP_TASK_STACK_SIZE 3072
 #define NEON_TCPIP_TASK_PRIORITY   tskIDLE_PRIORITY + 1
 #endif
 
@@ -581,17 +581,19 @@ uint32_t NeonTCPIP_IF_Get_DNS_Address(void)
 
 void NeonTCPIP_IF_Set_DNS_Address(const uint8_t *dnsaddr)
 {
-  ip_addr_t ip;
+    ip_addr_t ip;
 
-  /* DNS initialized by DHCP when call dhcp_start() */
-#if LWIP_DHCP
-  if (NeonTCPIP_Get_DHCP_State!=DHCP_START)
-#endif // LWIP_DHCP
-  {
-    dns_init();
-    IP_ADDR4(&ip, dnsaddr[0], dnsaddr[1], dnsaddr[2], dnsaddr[3]);
+    if (dnsaddr == NULL) {
+        return;
+    }
+
+    IP_ADDR4(&ip,
+             dnsaddr[0],
+             dnsaddr[1],
+             dnsaddr[2],
+             dnsaddr[3]);
+
     dns_setserver(0, &ip);
-  }
 }
 
 void dns_callback(const char *name, const ip_addr_t *ipaddr, void *callback_arg)
@@ -607,49 +609,43 @@ void dns_callback(const char *name, const ip_addr_t *ipaddr, void *callback_arg)
 
 int8_t NeonTCPIP_DNS_GetHostByName(const char *hostname, uint32_t *ipaddr)
 {
-  ip_addr_t iphost;
-  err_t err;
-  uint32_t tickstart = 0;
-  int8_t ret = 0;
+    ip_addr_t iphost;
+    err_t err;
+    uint32_t tickstart;
 
-  *ipaddr = 0;
-  err = dns_gethostbyname(hostname, &iphost, &dns_callback, ipaddr);
+    if (hostname == NULL || ipaddr == NULL) {
+        return -4;
+    }
 
-  switch (err) {
-    case ERR_OK:
-      *ipaddr = ip4_addr_get_u32(&iphost);
-      ret = 1;
-      break;
+    *ipaddr = 0;
 
-    case ERR_INPROGRESS:
-      tickstart = ethernetif_get_tick();
-      while (*ipaddr == 0) {
+    err = dns_gethostbyname(hostname,
+                            &iphost,
+                            dns_callback,
+                            ipaddr);
+
+    UART_Printf("[DNS] host=%s err=%d\n", hostname, (int)err);
+
+    if (err == ERR_OK) {
+        *ipaddr = ip4_addr_get_u32(ip_2_ip4(&iphost));
+        return 1;
+    }
+
+    if (err != ERR_INPROGRESS) {
+        return -4;
+    }
+
+    tickstart = ethernetif_get_tick();
+
+    while (*ipaddr == 0) {
         NeonTCPIP_ETH_Scheduler();
+
         if ((ethernetif_get_tick() - tickstart) >= TIMEOUT_DNS_REQUEST) {
-          ret = -1;
-          break;
+            return -1;
         }
-      }
+    }
 
-      if (ret == 0) {
-        if (*ipaddr == 0) {
-          ret = -2;
-        } else {
-          ret = 1;
-        }
-      }
-      break;
-
-    case ERR_ARG:
-      ret = -4;
-      break;
-
-    default:
-      ret = -4;
-      break;
-  }
-
-  return ret;
+    return 1;
 }
 
 #endif /* LWIP_DNS */

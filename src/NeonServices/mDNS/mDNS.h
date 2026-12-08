@@ -37,8 +37,13 @@
 #ifndef LWIP_HDR_MDNS_H
 #define LWIP_HDR_MDNS_H
 
+#include <stdbool.h>
 #include "lwip/apps/mdns_opts.h"
-#include "lwip/netif.h"
+#include "lwip/arch.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 enum mdns_sd_proto {
   DNSSD_PROTO_UDP = 0,
@@ -50,16 +55,43 @@ enum mdns_sd_proto {
 struct mdns_host;
 struct mdns_service;
 
-/** Callback function to add text to a reply, called when generating the reply */
+/* TXT callback runs in the mDNS task under its configuration lock.
+ * Only call MDNS_AddServiceTxtItem from this callback. Keep userdata alive
+ * until MDNS_DeInit returns successfully. Do not block or call other MDNS APIs.
+ */
 typedef void (*service_get_txt_fn_t)(struct mdns_service *service, void *txt_userdata);
 
-void mdns_resp_init(void);
+/* Task/socket implementation. Call from ordinary NeonRTOS application tasks,
+ * not from ISR or tcpip_thread. Initial configuration/startup must be serialized.
+ * MDNS_Init starts a task; it may return before link/IP/socket is ready.
+ * Services may be added immediately after a successful Init.
+ * MDNS_IsReady indicates at least one joined, usable socket.
+ * MDNS_DeInit requests stop and waits for task-owned socket/heap cleanup.
+ * Lifecycle calls Init/DeInit must be serialized by the application.
+ * Status values use lwIP err_t (0 = ERR_OK).
+ */
+int MDNS_Init(void);
+int MDNS_DeInit(void);
+bool MDNS_IsReady(void);
 
-err_t mdns_resp_add_netif(struct netif *netif, const char *hostname, u32_t dns_ttl);
-err_t mdns_resp_remove_netif(struct netif *netif);
+/* Host configuration persists across DeInit/Init. Defaults to lwIP hostname
+ * or W-Link-<MAC>, with TTL 120 seconds. Active changes queue an announcement.
+ */
+int MDNS_SetHostName(const char *hostname);
+int MDNS_SetHostTTL(u32_t dns_ttl);
 
-err_t mdns_resp_add_service(struct netif *netif, const char *name, const char *service, enum mdns_sd_proto proto, u16_t port, u32_t dns_ttl, service_get_txt_fn_t txt_fn, void *txt_userdata);
-err_t mdns_resp_add_service_txtitem(struct mdns_service *service, const char *txt, u8_t txt_len);
-void mdns_resp_netif_settings_changed(struct netif *netif);
+int MDNS_AddService(const char *name, const char *service,
+                    enum mdns_sd_proto proto, u16_t port, u32_t dns_ttl,
+                    service_get_txt_fn_t txt_fn, void *txt_userdata);
+int MDNS_AddServiceTxtItem(struct mdns_service *service, const char *txt, u8_t txt_len);
+
+/* Queue an announcement; the task sends it after a socket becomes ready.
+ * The task also detects DHCP/address/link changes automatically.
+ */
+void MDNS_Send_Notify(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* LWIP_HDR_MDNS_H */

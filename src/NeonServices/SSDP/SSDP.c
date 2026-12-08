@@ -108,7 +108,7 @@ static SSDP_Config config = {
     .model = "NeonRTOS", .version = "1.0",
     .manufacturer = "NeonRTOS", .port = 80
 };
-static sys_mutex_t state_mutex;
+static NeonRTOS_LockObj_t state_mutex;
 static bool initialized;
 static bool routes_registered;
 static bool network_ready;
@@ -140,8 +140,6 @@ typedef struct {
 /* Allocated once by SSDP_Init; retained across network reconnects. */
 static PendingResponse *responses = NULL;
 
-static void lock_state(void) { if (initialized) sys_mutex_lock(&state_mutex); }
-static void unlock_state(void) { if (initialized) sys_mutex_unlock(&state_mutex); }
 static bool due(uint32_t now, uint32_t deadline) { return (int32_t)(now - deadline) >= 0; }
 
 static unsigned char ascii_lower(unsigned char c)
@@ -178,17 +176,25 @@ static bool safe_value(const char *s)
 
 static void set_value(char *dst, size_t cap, const char *src)
 {
+    const bool lock_required = initialized;
     if (!src || !safe_value(src)) return;
-    lock_state();
+    if (lock_required) {
+        while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+            NeonRTOS_Sleep(1);
+    }
     snprintf(dst, cap, "%s", src);
-    unlock_state();
+    if (lock_required) NeonRTOS_LockObjUnlock(&state_mutex);
 }
 
 void SSDP_SetServicePort(uint16_t port)
 {
-    lock_state();
+    const bool lock_required = initialized;
+    if (lock_required) {
+        while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+            NeonRTOS_Sleep(1);
+    }
     config.port = port ? port : 80;
-    unlock_state();
+    if (lock_required) NeonRTOS_LockObjUnlock(&state_mutex);
 }
 void SSDP_SetServiceURL(const char *url)
 {
@@ -206,16 +212,46 @@ void SSDP_SetManufacturerName(const char *s) { set_value(config.manufacturer, si
 void SSDP_SetManufacturerURL(const char *s) { set_value(config.manufacturer_url, sizeof(config.manufacturer_url), s); }
 
 void SSDP_Register_OnSendNotifyIndCallBack(SSDP_On_Send_Notify_Ind_CB cb)
-{ lock_state(); On_Send_Notify_Ind_Callback = cb; unlock_state(); }
+{
+    const bool lock_required = initialized;
+    if (lock_required) {
+        while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+            NeonRTOS_Sleep(1);
+    }
+    On_Send_Notify_Ind_Callback = cb;
+    if (lock_required) NeonRTOS_LockObjUnlock(&state_mutex);
+}
 void SSDP_Register_OnRecvNotifyIndCallback(SSDP_On_Recv_Notify_Ind_CB cb)
-{ lock_state(); On_Recv_Notify_Ind_Callback = cb; unlock_state(); }
+{
+    const bool lock_required = initialized;
+    if (lock_required) {
+        while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+            NeonRTOS_Sleep(1);
+    }
+    On_Recv_Notify_Ind_Callback = cb;
+    if (lock_required) NeonRTOS_LockObjUnlock(&state_mutex);
+}
 void SSDP_Register_OnRecvSearchReqCallBack(SSDP_On_Recv_Search_Req_CB cb)
-{ lock_state(); On_Recv_Search_Req_Callback = cb; unlock_state(); }
+{
+    const bool lock_required = initialized;
+    if (lock_required) {
+        while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+            NeonRTOS_Sleep(1);
+    }
+    On_Recv_Search_Req_Callback = cb;
+    if (lock_required) NeonRTOS_LockObjUnlock(&state_mutex);
+}
 
 static SSDP_Config get_config(void)
 {
+    const bool lock_required = initialized;
     SSDP_Config c;
-    lock_state(); c = config; unlock_state();
+    if (lock_required) {
+        while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+            NeonRTOS_Sleep(1);
+    }
+    c = config;
+    if (lock_required) NeonRTOS_LockObjUnlock(&state_mutex);
     return c;
 }
 
@@ -405,10 +441,11 @@ static void advertise_one(const SSDP_Config *c, const char *target,
     append(&b, "Model: %s/%s\r\n", c->model, c->version);
     header(&b, "DeviceType", c->type);
     if (*c->device_id) header(&b, "DeviceID", c->device_id);
-    lock_state();
+    while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+        NeonRTOS_Sleep(1);
     notify_cb = On_Send_Notify_Ind_Callback;
     response_cb = On_Recv_Search_Req_Callback;
-    unlock_state();
+    NeonRTOS_LockObjUnlock(&state_mutex);
     if (notify && notify_cb) custom_headers(&b, notify_cb(), *c->device_id != '\0');
     if (!notify && response_cb) custom_headers(&b, response_cb(), *c->device_id != '\0');
     append(&b, "\r\n");
@@ -436,7 +473,13 @@ static void notify_now(void)
 /* Preserve the original callable symbol; never use a socket from a timer/task. */
 void SSDP_Send_Notify(void)
 {
-    lock_state(); notify_pending = true; unlock_state();
+    const bool lock_required = initialized;
+    if (lock_required) {
+        while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+            NeonRTOS_Sleep(1);
+    }
+    notify_pending = true;
+    if (lock_required) NeonRTOS_LockObjUnlock(&state_mutex);
 }
 
 static bool compatible_urn(const char *target, const char *actual)
@@ -578,32 +621,33 @@ static void handle_search_response(const char *headers)
     mode = classify_st(st);
     if (!f[6].ptr && starts(st, "urn:") && strstr(st, ":device:")) f[6] = f[4];
 
-    lock_state();
+    while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+        NeonRTOS_Sleep(1);
     if (SSDP_Current_Status != SSDP_Status_Searching || !search_started ||
         due(sys_now(), search_deadline) ||
         (!equal(active_target, SSDP_All) && !equal(active_target, st)) ||
         (!equal(active_target, SSDP_All) && mode == SSDP_Search_Target_None)) {
-        unlock_state(); return;
+        NeonRTOS_LockObjUnlock(&state_mutex); return;
     }
     uuid_target(self, sizeof(self), &config);
     if (f[8].len >= strlen(self) && eq_n(f[8].ptr, self, strlen(self)) &&
         (f[8].len == strlen(self) ||
          (f[8].len >= strlen(self)+2 && f[8].ptr[strlen(self)] == ':' &&
           f[8].ptr[strlen(self)+1] == ':'))) {
-        unlock_state(); return; /* our own multicast search */
+        NeonRTOS_LockObjUnlock(&state_mutex); return; /* our own multicast search */
     }
     for (tail = &SSDP_Search_Result.start; *tail; tail = &(*tail)->next)
         if (same_device((char*)(*tail)->UUID, f[8], (char*)(*tail)->Location, f[2])) {
             /* Prefer the device-type reply when an earlier root/UUID reply
              * lacked type information. Do not add three rows for one device. */
             if (!*(*tail)->DeviceType && f[6].len) { replaced = *tail; break; }
-            unlock_state(); return;
+            NeonRTOS_LockObjUnlock(&state_mutex); return;
         }
     if (!replaced && SSDP_Search_Result.num_found_nodes >= SSDP_MAX_SEARCH_RESULTS) {
-        unlock_state(); return;
+        NeonRTOS_LockObjUnlock(&state_mutex); return;
     }
     node = mem_Malloc(sizeof(*node)+fields_size(f, n));
-    if (!node) { unlock_state(); return; }
+    if (!node) { NeonRTOS_LockObjUnlock(&state_mutex); return; }
     memset(node, 0, sizeof(*node));
     out = (char*)(node+1);
     node->Cache_Controll = (uint8_t*)copy_field(&out,f[0]);
@@ -624,7 +668,7 @@ static void handle_search_response(const char *headers)
         *tail = node;
         SSDP_Search_Result.num_found_nodes++;
     }
-    unlock_state();
+    NeonRTOS_LockObjUnlock(&state_mutex);
 }
 
 static void handle_notify(const char *headers)
@@ -638,7 +682,10 @@ static void handle_notify(const char *headers)
         get_field(headers,"DeviceID"), get_field(headers,"USN")
     };
     char *copy, *out;
-    lock_state(); cb = On_Recv_Notify_Ind_Callback; unlock_state();
+    while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+        NeonRTOS_Sleep(1);
+    cb = On_Recv_Notify_Ind_Callback;
+    NeonRTOS_LockObjUnlock(&state_mutex);
     if (!cb || !f[3].len || !f[4].len || !f[9].len) return;
     if (!field_equal(f[4],"ssdp:byebye") && !f[2].len) return;
     copy = mem_Malloc(fields_size(f,sizeof(f)/sizeof(f[0])));
@@ -742,9 +789,10 @@ static int request_search(SSDP_Search_Target_Type mode, const uint8_t *target,
     }
     n = snprintf(st,sizeof(st),"%s%s",prefix,arg);
     if (n < 0 || (size_t)n >= sizeof(st)) return -1;
-    lock_state();
-    if (!network_ready) { unlock_state(); return -3; }
-    if (SSDP_Current_Status != SSDP_Status_Idle) { unlock_state(); return -2; }
+    while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+        NeonRTOS_Sleep(1);
+    if (!network_ready) { NeonRTOS_LockObjUnlock(&state_mutex); return -3; }
+    if (SSDP_Current_Status != SSDP_Status_Idle) { NeonRTOS_LockObjUnlock(&state_mutex); return -2; }
     delete_results_locked();
     memcpy(active_target, st, (size_t)n+1);
     active_duration = duration ? (uint32_t)duration : SSDP_DEFAULT_SEARCH_TIMEOUT;
@@ -754,7 +802,7 @@ static int request_search(SSDP_Search_Target_Type mode, const uint8_t *target,
     search_pending = true;
     search_started = false;
     SSDP_Current_Status = SSDP_Status_Searching;
-    unlock_state();
+    NeonRTOS_LockObjUnlock(&state_mutex);
     return 0;
 }
 
@@ -765,7 +813,11 @@ int SSDP_Search_NodesEx(SSDP_Search_Target_Type mode, const uint8_t* target,
 bool SSDP_IsReady(void)
 {
     bool ready;
-    lock_state(); ready=network_ready; unlock_state();
+    if (!initialized) return false;
+    while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+        NeonRTOS_Sleep(1);
+    ready=network_ready;
+    NeonRTOS_LockObjUnlock(&state_mutex);
     return ready;
 }
 
@@ -776,7 +828,8 @@ void SSDP_Search_Nodes(SSDP_Search_Target_Type mode, uint8_t* target,
 static void finish_search(void)
 {
     SSDP_On_Search_Nodes_Done_CB cb = NULL;
-    lock_state();
+    while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+        NeonRTOS_Sleep(1);
     if (SSDP_Current_Status == SSDP_Status_Searching) {
         search_pending = search_started = retry_search = false;
         SSDP_Current_Status = SSDP_Status_KeepingResult;
@@ -784,11 +837,14 @@ static void finish_search(void)
         On_Search_Nodes_Done_Callback = NULL;
         result_deadline = sys_now() + SSDP_SEARCH_RESULT_DEL_TIME;
     }
-    unlock_state();
+    NeonRTOS_LockObjUnlock(&state_mutex);
     if (cb) {
         cb(&SSDP_Search_Result);
         /* Results remain valid throughout slow callbacks. */
-        lock_state(); result_deadline = sys_now() + SSDP_SEARCH_RESULT_DEL_TIME; unlock_state();
+        while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+            NeonRTOS_Sleep(1);
+        result_deadline = sys_now() + SSDP_SEARCH_RESULT_DEL_TIME;
+        NeonRTOS_LockObjUnlock(&state_mutex);
     }
 }
 
@@ -814,38 +870,42 @@ static void start_pending_search(void)
 {
     char target[SSDP_TARGET_SIZE];
     uint32_t duration;
-    lock_state();
-    if (!search_pending) { unlock_state(); return; }
+    while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+        NeonRTOS_Sleep(1);
+    if (!search_pending) { NeonRTOS_LockObjUnlock(&state_mutex); return; }
     search_pending = false;
     duration = active_duration;
     memcpy(target, active_target, sizeof(target));
-    unlock_state();
+    NeonRTOS_LockObjUnlock(&state_mutex);
     if (!transmit_search(target,duration)) { finish_search(); return; }
-    lock_state();
+    while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+        NeonRTOS_Sleep(1);
     search_started = true;
     search_deadline = sys_now()+duration;
     retry_search_at = sys_now()+100U;
     retry_search = true;
-    unlock_state();
+    NeonRTOS_LockObjUnlock(&state_mutex);
 }
 
 static void repeat_search_if_due(uint32_t now)
 {
     char target[SSDP_TARGET_SIZE];
     uint32_t duration;
-    lock_state();
+    while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+        NeonRTOS_Sleep(1);
     if (!retry_search || !search_started || !due(now,retry_search_at) ||
-        due(now,search_deadline)) { unlock_state(); return; }
+        due(now,search_deadline)) { NeonRTOS_LockObjUnlock(&state_mutex); return; }
     retry_search=false;
     duration=active_duration;
     memcpy(target,active_target,sizeof(target));
-    unlock_state();
+    NeonRTOS_LockObjUnlock(&state_mutex);
     (void)transmit_search(target,duration);
 }
 
 /* HTTP status and callbacks are synchronized with the owner task. */
 int SSDP_Get_Search_Result(cJSON *rsp_json)
 {
+    const bool lock_required = initialized;
     cJSON *result, *array, *item;
     SSDP_Search_Response_Item *p;
     SSDP_Status status;
@@ -853,7 +913,10 @@ int SSDP_Get_Search_Result(cJSON *rsp_json)
         "All","Specific Device Type","Specific Device ID","Specific Model","UUID"
     };
     if (!rsp_json || !(result = cJSON_CreateObject())) return -1;
-    lock_state();
+    if (lock_required) {
+        while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+            NeonRTOS_Sleep(1);
+    }
     status = SSDP_Current_Status;
     if (status == SSDP_Status_KeepingResult) {
         cJSON_AddStringToObject(result,"status","search done");
@@ -879,11 +942,11 @@ int SSDP_Get_Search_Result(cJSON *rsp_json)
         }
     } else cJSON_AddStringToObject(result,"status",
                 status == SSDP_Status_Searching ? "searching" : "idle");
-    unlock_state();
+    if (lock_required) NeonRTOS_LockObjUnlock(&state_mutex);
     cJSON_AddItemToObject(rsp_json,"result",result);
     return 0;
 fail:
-    unlock_state();
+    if (lock_required) NeonRTOS_LockObjUnlock(&state_mutex);
     cJSON_Delete(result);
     return -1;
 }
@@ -1044,7 +1107,10 @@ static bool configure_multicast(int fd, uint32_t ip)
 
 static void close_network(void)
 {
-    lock_state(); network_ready=false; unlock_state();
+    while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+        NeonRTOS_Sleep(1);
+    network_ready=false;
+    NeonRTOS_LockObjUnlock(&state_mutex);
     /* lwIP removes socket-owned IGMP memberships on close. */
     if (listen_fd>=0) { close(listen_fd); listen_fd=-1; }
     if (search_fd>=0) { close(search_fd); search_fd=-1; }
@@ -1082,7 +1148,10 @@ static bool open_network(uint32_t ip)
     if (bind(search_fd,(struct sockaddr*)&addr,sizeof(addr))<0 ||
         !configure_multicast(search_fd,ip)) goto fail;
     joined_ip=ip;
-    lock_state(); network_ready=true; unlock_state();
+    while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+        NeonRTOS_Sleep(1);
+    network_ready=true;
+    NeonRTOS_LockObjUnlock(&state_mutex);
     return true;
 fail:
     SSDP_DEBUG("SSDP socket/bind/join failed; retrying\n");
@@ -1107,17 +1176,21 @@ void SSDP_Task(void *param)
     uint32_t next_notify=0;
     (void)param;
     ethernetif_get_hardware_mac(mac);
-    lock_state();
+    while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+        NeonRTOS_Sleep(1);
     snprintf(config.uuid,sizeof(config.uuid),"38323636-4558-4dda-9188-%02x%02x%02x%02x%02x%02x",
              (unsigned)mac[0],(unsigned)mac[1],(unsigned)mac[2],
              (unsigned)mac[3],(unsigned)mac[4],(unsigned)mac[5]);
-    unlock_state();
+    NeonRTOS_LockObjUnlock(&state_mutex);
     random_state=sys_now() ^ ((uint32_t)mac[2]<<24 | (uint32_t)mac[3]<<16 |
                             (uint32_t)mac[4]<<8 | mac[5]);
     if (!random_state) random_state=1;
     for (;;) {
         bool registered;
-        lock_state(); registered=routes_registered; unlock_state();
+        while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+            NeonRTOS_Sleep(1);
+        registered=routes_registered;
+        NeonRTOS_LockObjUnlock(&state_mutex);
         if (registered) break;
         NeonRTOS_Sleep(SSDP_POLL_MS);
     }
@@ -1128,13 +1201,14 @@ void SSDP_Task(void *param)
         fd_set readfds;
         struct timeval tv;
         int ret, maxfd;
-        lock_state();
+        while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+            NeonRTOS_Sleep(1);
         timeout=search_started && due(now,search_deadline);
         if (SSDP_Current_Status==SSDP_Status_KeepingResult && due(now,result_deadline)) {
             delete_results_locked();
             SSDP_Current_Status=SSDP_Status_Idle;
         }
-        unlock_state();
+        NeonRTOS_LockObjUnlock(&state_mutex);
         if (timeout) finish_search();
 
         if (joined_ip && joined_ip!=ip) close_network();
@@ -1146,7 +1220,10 @@ void SSDP_Task(void *param)
         start_pending_search();
         now=sys_now();
         repeat_search_if_due(now);
-        lock_state(); force_notify=notify_pending; notify_pending=false; unlock_state();
+        while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+            NeonRTOS_Sleep(1);
+        force_notify=notify_pending; notify_pending=false;
+        NeonRTOS_LockObjUnlock(&state_mutex);
         if (force_notify || due(now,next_notify)) {
             notify_now();
             next_notify=sys_now()+SSDP_NOTIFY_INTERVAL;
@@ -1172,10 +1249,12 @@ int SSDP_Init(void)
 {
     /* Call once from application init before concurrent use. */
     if (initialized) return 0;
-    if (sys_mutex_new(&state_mutex)!=ERR_OK) return -1;
+    if (NeonRTOS_LockObjCreate(&state_mutex) != NeonRTOS_OK) return -1;
+    /* Match W-Link driver convention: release newly created lock. */
+    NeonRTOS_LockObjUnlock(&state_mutex);
     responses = mem_Malloc(sizeof(*responses) * SSDP_PENDING_MAX);
     if (!responses) {
-        sys_mutex_free(&state_mutex);
+        NeonRTOS_LockObjDelete(&state_mutex);
         return -1;
     }
     memset(responses, 0, sizeof(*responses) * SSDP_PENDING_MAX);
@@ -1185,11 +1264,14 @@ int SSDP_Init(void)
         initialized=false;
         mem_Free(responses);
         responses = NULL;
-        sys_mutex_free(&state_mutex);
+        NeonRTOS_LockObjDelete(&state_mutex);
         return -1;
     }
     HTTPd_Register_CGI_URL_Callback("/SSDP",SSDP_CGI_Root,NULL);
     HTTPd_Register_CGI_URL_Callback(SSDP_DESCRIPTION_PATH,description_cgi,NULL);
-    lock_state(); routes_registered=true; unlock_state();
+    while (NeonRTOS_LockObjLock(&state_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK)
+        NeonRTOS_Sleep(1);
+    routes_registered=true;
+    NeonRTOS_LockObjUnlock(&state_mutex);
     return 0;
 }

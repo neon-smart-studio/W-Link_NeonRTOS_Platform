@@ -15,6 +15,7 @@
 
 #include "NeonServices/HTTPd/HTTPd.h"
 #include "NeonServices/SSDP/SSDP.h"
+#include "NeonServices/mDNS/mDNS.h"
 #include "NeonServices/Telnet/Telnet.h"
 
 #include "NeonAppInterface.h"
@@ -519,6 +520,18 @@ int Network_On_GET_Callback(App_Interface_Protocol protocol, cJSON *in_json, cJS
 }
 #endif //CONFIG_SUPPORT_INTERNET
 
+static void MDNS_HTTP_TXT_Callback(struct mdns_service *service,
+                                   void *txt_userdata)
+{
+    (void)txt_userdata;
+
+    MDNS_AddServiceTxtItem(service, "path=/",
+                           strlen("path=/"));
+
+    MDNS_AddServiceTxtItem(service, "version=" USER_APP_VERSION,
+                           strlen("version=" USER_APP_VERSION));
+}
+
 void Init_Thread(void* p)
 {
 #ifdef CONFIG_SUPPORT_INTERNET
@@ -531,9 +544,22 @@ void Init_Thread(void* p)
     SSDP_SetModelVersion(USER_APP_VERSION);
     SSDP_SetManufacturerName(MANUFACTURE_NAME);
     
+    MDNS_SetHostName(HTTP_Host_Name);
+    MDNS_SetHostTTL(120);
+
     HTTPd_Init();
 
     SSDP_Init();
+
+    MDNS_Init();
+
+    MDNS_AddService(USER_APP_MODEL_NAME,
+                        "_http",
+                        DNSSD_PROTO_TCP,
+                        HTTP_PORT,
+                        4500,
+                        MDNS_HTTP_TXT_Callback,
+                        NULL);
 
     Telnet_Server_Init();
 

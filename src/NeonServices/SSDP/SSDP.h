@@ -29,9 +29,22 @@ License (MIT license):
 #ifndef SSDP_H
 #define SSDP_H
 
+#include <stdint.h>
+#include <stdbool.h>
 #include "NeonRTOS.h"
+#include "Utils/cJSON/cJSON.h"
 
+/* All times are milliseconds except SSDP_CACHE_MAX_AGE (seconds). */
 #define SSDP_NOTIFY_INTERVAL             30000
+#ifndef SSDP_CACHE_MAX_AGE
+#define SSDP_CACHE_MAX_AGE               180
+#endif
+#ifndef SSDP_MAX_SEARCH_RESULTS
+#define SSDP_MAX_SEARCH_RESULTS          32
+#endif
+#ifndef SSDP_DESCRIPTION_PATH
+#define SSDP_DESCRIPTION_PATH            "/ssdp.xml"
+#endif
 #define SSDP_DEFAULT_SEARCH_TIMEOUT      1000
 #define SSDP_SEARCHNEARBY_TIME           5000
 #define SSDP_SEARCH_RESULT_DEL_TIME      5000
@@ -104,28 +117,48 @@ typedef struct SSDP_Search_Node_List_t
     SSDP_Search_Response_Item* start;
 }SSDP_Search_Node_List;
 
-typedef uint8_t*(*SSDP_On_Send_Notify_Ind_CB)(void);//return data buf will be free automatic
+/* Send callbacks return NULL or NUL-terminated custom header lines allocated
+ * with mem_Malloc; SSDP frees the original pointer once. Standard headers may
+ * not be overridden. Receive callbacks borrow data only for the call. */
+typedef uint8_t*(*SSDP_On_Send_Notify_Ind_CB)(void);
 typedef void(*SSDP_On_Recv_Notify_Ind_CB)(SSDP_Notify_Inf* notify_inf, uint8_t* headers_buf);
-typedef uint8_t*(*SSDP_On_Recv_Search_Req_CB)(void);//return data buf will be free automatic
+typedef uint8_t*(*SSDP_On_Recv_Search_Req_CB)(void);
 typedef void(*SSDP_On_Search_Nodes_Done_CB)(SSDP_Search_Node_List* ssdp_search_result);
 
-int SSDP_Init();
+int SSDP_Init(void);
 
 void SSDP_Register_OnSendNotifyIndCallBack(SSDP_On_Send_Notify_Ind_CB cb);
 void SSDP_Register_OnRecvNotifyIndCallback(SSDP_On_Recv_Notify_Ind_CB cb);
 void SSDP_Register_OnRecvSearchReqCallBack(SSDP_On_Recv_Search_Req_CB cb);
+/* Search completion runs in the SSDP task; result pointers are borrowed.
+ * A search requires an operational IPv4 interface and no active/retained search.
+ * search_time is milliseconds, clamped to 1200..60000 (0 selects default). */
 void SSDP_Search_Nodes(SSDP_Search_Target_Type SSDP_stt, uint8_t* SSDP_search_target, NeonRTOS_Time_t search_time, SSDP_On_Search_Nodes_Done_CB cb);
+/* Optional status-returning API. 0 = accepted, -1 = invalid target,
+ * -2 = busy/result retained, -3 = network not ready. */
+int SSDP_Search_NodesEx(SSDP_Search_Target_Type mode, const uint8_t* target,
+                        NeonRTOS_Time_t search_time, SSDP_On_Search_Nodes_Done_CB cb);
+bool SSDP_IsReady(void);
+void SSDP_Send_Notify(void);
+
+/* Legacy unbounded formatting helpers: caller owns sufficient buffer space. */
 uint8_t* SSDP_Parse_Reguest_Method(uint8_t* buf, SSDP_Method req_method, uint8_t* req_path);
 uint8_t* SSDP_Parse_Headers(uint8_t* buf, const char* header_str, const char* header_val);
 uint8_t* SSDP_Parse_End_Of_Headers(uint8_t* buf);
 uint8_t* SSDP_Get_Header_Value(uint8_t* buf, uint8_t* header_str);
 void SSDP_SetServicePort(uint16_t port);
+/* Local presentation URL, default "/". LOCATION always points to the
+ * built-in XML at SSDP_DESCRIPTION_PATH. NULL/empty resets to "/". */
 void SSDP_SetServiceURL(const char *url);
 void SSDP_SetDeviceType(const char *deviceType);
+void SSDP_SetDeviceID(const char *deviceID);
 void SSDP_SetModelName(const char *name);
 void SSDP_SetModelVersion(const char *num);
 void SSDP_SetManufacturerName(const char *name);
 void SSDP_SetManufacturerURL(const char *url);
+
+int SSDP_Get_Search_Result(cJSON *rsp_json);
+int SSDP_Get_Header_Value_Length(uint8_t* header_val_str);
 
 int Process_SSDP_JSON_POST_Msg(cJSON* message);
 int Process_SSDP_JSON_GET_Msg(cJSON* message, cJSON* rsp_json);

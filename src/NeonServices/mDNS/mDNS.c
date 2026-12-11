@@ -2461,19 +2461,18 @@ mdns_release_memory(void)
   mdns_tx.len = 0;
 }
 
-static void
-MDNS_Task(void *arg)
+static void MDNS_Task(void *arg)
 {
   int fd4 = -1, fd6 = -1;
 #if LWIP_IPV4
   bool pktinfo4 = false;
 #endif
-  u32_t last_poll = sys_now() - MDNS_NETIF_POLL_MS;
+  u32_t last_poll = NeonRTOS_Millis() - MDNS_NETIF_POLL_MS;
   (void)arg;
 
   memset(&mdns_iface, 0, sizeof(mdns_iface));
   for (;;) {
-    u32_t now = sys_now();
+    u32_t now = NeonRTOS_Millis();
     bool stop;
     mdns_lock();
     stop = mdns_stopping;
@@ -2606,8 +2605,7 @@ MDNS_Task(void *arg)
   NeonRTOS_TaskDelete(NULL);
 }
 
-int
-MDNS_SetHostName(const char *hostname)
+int MDNS_SetHostName(const char *hostname)
 {
   if (!mdns_valid_hostname(hostname)) return ERR_ARG;
   if (mdns_ensure_mutex() != ERR_OK) return ERR_MEM;
@@ -2621,8 +2619,7 @@ MDNS_SetHostName(const char *hostname)
   return ERR_OK;
 }
 
-int
-MDNS_SetHostTTL(u32_t dns_ttl)
+int MDNS_SetHostTTL(u32_t dns_ttl)
 {
   if (!dns_ttl) return ERR_ARG;
   if (mdns_ensure_mutex() != ERR_OK) return ERR_MEM;
@@ -2638,8 +2635,7 @@ MDNS_SetHostTTL(u32_t dns_ttl)
 
 /* Start the task and allocate its buffers now. Registration is allowed
  * immediately, even before DHCP or the multicast socket becomes ready. */
-int
-MDNS_Init(void)
+int MDNS_Init(void)
 {
   int rc = ERR_OK;
   if (mdns_ensure_mutex() != ERR_OK) return ERR_MEM;
@@ -2684,8 +2680,7 @@ done:
   return rc;
 }
 
-bool
-MDNS_IsReady(void)
+bool MDNS_IsReady(void)
 {
   bool ready;
   if (!mdns_mutex_created) return false;
@@ -2695,8 +2690,7 @@ MDNS_IsReady(void)
   return ready;
 }
 
-void
-MDNS_Send_Notify(void)
+void MDNS_Send_Notify(void)
 {
   if (!mdns_mutex_created) return;
   mdns_lock();
@@ -2704,8 +2698,7 @@ MDNS_Send_Notify(void)
   NeonRTOS_LockObjUnlock(&mdns_mutex);
 }
 
-int
-MDNS_DeInit(void)
+int MDNS_DeInit(void)
 {
   u32_t start;
   if (!mdns_mutex_created) return ERR_OK;
@@ -2744,8 +2737,7 @@ MDNS_DeInit(void)
  * @param txt_userdata Userdata pointer for txt_fn
  * @return ERR_OK if the service was added to the netif, an err_t otherwise
  */
-int
-MDNS_AddService(const char *name, const char *service, enum mdns_sd_proto proto,
+int MDNS_AddService(const char *name, const char *service, enum mdns_sd_proto proto,
                 u16_t port, u32_t dns_ttl, service_get_txt_fn_t txt_fn,
                 void *txt_userdata)
 {
@@ -2806,8 +2798,7 @@ done:
  * @param txt_len Length of string
  * @return ERR_OK if the string was added to the reply, an err_t otherwise
  */
-int
-MDNS_AddServiceTxtItem(struct mdns_service *service, const char *txt, u8_t txt_len)
+int MDNS_AddServiceTxtItem(struct mdns_service *service, const char *txt, u8_t txt_len)
 {
   struct mdns_domain *data;
   if (!service || (txt_len && !txt)) return ERR_ARG;

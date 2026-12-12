@@ -43,7 +43,6 @@ typedef struct HTTPd_WebSocked_Client_Connection
 #ifdef HTTPD_USE_SSL
 	ssl_context client_ssl_ctx;
 #endif
-        NeonRTOS_TaskHandle clientTaskHandle;
 	struct sockaddr client_socket_addr;
         HTTPd_Connection_Mode connetion_mode;
 	NeonRTOS_TimerHandle connection_timeout_timer;
@@ -329,7 +328,6 @@ static void HTTPd_Restore_Variables(uint8_t client_index)
     HTTPd_WebSocked_Client_Connection *c = HTTPd_WebSocketd_Client_List[client_index];
 
     c->socket_id = -1;
-    c->clientTaskHandle = NULL;
 
     c->connetion_mode = HTTPd_Connection_Mode_Close;
     c->connection_timeout_timer = NULL;
@@ -418,22 +416,6 @@ static uint8_t GetNumOfHttpdClient()
 		current_http_client++;
 	}
 	return current_http_client;
-}
-
-static int FindHttpdClient(int http_client_sockID)
-{
-	for (uint8_t k = 0;k < HTTPD_MAX_CLIENTS; k++)
-	{
-		if (HTTPd_WebSocketd_Client_List[k]==NULL)
-                {
-			continue;
-                }
-		if (HTTPd_WebSocketd_Client_List[k]->socket_id == http_client_sockID)
-		{
-			return k;
-		}
-	}
-	return -1;
 }
 
 static bool HTTPd_WebSocket_Send_Control_Frame(
@@ -2107,7 +2089,6 @@ void HTTP_Server_Task(void *pvParameters)
         server_addr.sin_port = htons(HTTP_PORT); /* Local port */
         int socket_errno;
         socklen_t socket_errno_optlen = sizeof(socket_errno);
-
         
 #ifdef HTTPD_USE_SSL
         x509_crt server_x509;
@@ -2233,13 +2214,11 @@ void HTTP_Server_Task(void *pvParameters)
                         {
                                 while (j < HTTPD_MAX_CLIENTS)
                                 {
-                                        if(HTTPd_WebSocketd_Client_List[j] == NULL ||
-                                           HTTPd_WebSocketd_Client_List[j]->socket_id < 0)
+                                        if(HTTPd_WebSocketd_Client_List[j] == NULL || HTTPd_WebSocketd_Client_List[j]->socket_id < 0)
                                         {
                                                 if (HTTPd_WebSocketd_Client_List[j] == NULL)
                                                 {
-                                                        HTTPd_WebSocketd_Client_List[j] =
-                                                            mem_Malloc(sizeof(HTTPd_WebSocked_Client_Connection));
+                                                        HTTPd_WebSocketd_Client_List[j] = mem_Malloc(sizeof(HTTPd_WebSocked_Client_Connection));
                                                         if (HTTPd_WebSocketd_Client_List[j] == NULL)
                                                         {
                                                                 //UART_Printf("[HTTPD Server] current_http_socketID = %d mem_Malloc failed\n", current_http_socketID);
@@ -2845,15 +2824,15 @@ void HTTP_Server_Task(void *pvParameters)
 *******************************************************************************/
 int HTTPd_Init()
 {
-    if(NeonRtFsInit()!=NEONRTFS_INIT_RESULT_OK)
-    {
-          //UART_Printf("HTTP Server No Web Image in Flash\n");
-    }
-    
-    if(NeonRTOS_TaskCreate(HTTP_Server_Task, (signed const char *)"httpd", HTTP_STACK_SIZE, NULL, HTTP_TASK_PRIORITY, NULL)!=NeonRTOS_OK)
-    {
-          return -1;
-    }
-    
-    return 0;
+        if(NeonRtFsInit()!=NEONRTFS_INIT_RESULT_OK)
+        {
+                //UART_Printf("HTTP Server No Web Image in Flash\n");
+        }
+        
+        if(NeonRTOS_TaskCreate(HTTP_Server_Task, (signed const char *)"httpd", HTTP_STACK_SIZE, NULL, HTTP_TASK_PRIORITY, NULL)!=NeonRTOS_OK)
+        {
+                return -1;
+        }
+        
+        return 0;
 }

@@ -200,17 +200,6 @@ mdns_put_u16(u8_t *p, u16_t value)
  * and touches the network/receive/transmit buffers. */
 static NeonRTOS_LockObj_t mdns_mutex;
 static bool mdns_mutex_created;
-
-/* Preserve the blocking mutex contract; do not enter a protected region
- * unless NeonRTOS confirms that the lock was acquired. */
-static void
-mdns_lock(void)
-{
-  while (NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER) != NeonRTOS_OK) {
-    NeonRTOS_Sleep(1);
-  }
-}
-
 static bool mdns_running;
 static bool mdns_stopping;
 static bool mdns_ready;
@@ -2118,28 +2107,14 @@ mdns_snapshot_fill(struct mdns_interface *out)
   }
 #endif
 }
-#if !LWIP_TCPIP_CORE_LOCKING
-static sys_sem_t mdns_snapshot_sem;
-static void
-mdns_snapshot_callback(void *arg)
-{
-  mdns_snapshot_fill((struct mdns_interface *)arg);
-  sys_sem_signal(&mdns_snapshot_sem);
-}
-#endif
 
 static bool
 mdns_snapshot_get(struct mdns_interface *out)
 {
-#if LWIP_TCPIP_CORE_LOCKING
   LOCK_TCPIP_CORE();
   mdns_snapshot_fill(out);
   UNLOCK_TCPIP_CORE();
-#else
-  if (tcpip_callback(mdns_snapshot_callback, out) != ERR_OK) return false;
-  /* The callback owns out until signal. No API/config lock is held here. */
-  sys_arch_sem_wait(&mdns_snapshot_sem, 0);
-#endif
+  
   return true;
 }
 
@@ -2419,7 +2394,7 @@ mdns_read_socket(int fd, int family, bool pktinfo)
   /* Extra byte distinguishes oversized/truncated UDP datagrams. */
   if (n < (int)MDNS_DNS_HEADER_SIZE || n > MDNS_RX_PACKET_SIZE ||
       fromlen > sizeof(src)) return;
-  mdns_lock();
+  NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
   if (!mdns_stopping) {
     mdns_process_datagram(fd, family, &src, fromlen, mdns_rx_data, (u16_t)n, direct);
   }
@@ -2474,7 +2449,7 @@ static void MDNS_Task(void *arg)
   for (;;) {
     u32_t now = NeonRTOS_Millis();
     bool stop;
-    mdns_lock();
+    NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
     stop = mdns_stopping;
     NeonRTOS_LockObjUnlock(&mdns_mutex);
     if (stop) break;
@@ -2486,7 +2461,7 @@ static void MDNS_Task(void *arg)
         bool changed = memcmp(&mdns_iface, &fresh, sizeof(fresh)) != 0;
         bool opened = false;
         if (changed) {
-          mdns_lock();
+          NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
           mdns_ready = false;
           NeonRTOS_LockObjUnlock(&mdns_mutex);
 #if LWIP_IPV4
@@ -2510,7 +2485,7 @@ static void MDNS_Task(void *arg)
           if (fd6 >= 0) opened = true;
         }
 #endif
-        mdns_lock();
+        NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
         mdns_ready = fd4 >= 0 || fd6 >= 0;
         if (changed || opened) {
           mdns_default_hostname(&mdns_iface, mdns_active_host->name);
@@ -2521,7 +2496,7 @@ static void MDNS_Task(void *arg)
     }
 
     /* Socket ownership stays in this task; API requests just set a flag. */
-    mdns_lock();
+    NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
     stop = mdns_stopping;
     if (!stop && mdns_notify_pending && mdns_ready) {
       mdns_notify_pending = false;
@@ -2558,7 +2533,7 @@ static void MDNS_Task(void *arg)
 #endif
       } else if (rc < 0) {
         /* No tight error loop. Reopen sockets on the next network poll. */
-        mdns_lock();
+        NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
         mdns_ready = false;
         NeonRTOS_LockObjUnlock(&mdns_mutex);
 #if LWIP_IPV4
@@ -2595,7 +2570,7 @@ static void MDNS_Task(void *arg)
 #if !LWIP_TCPIP_CORE_LOCKING
   sys_sem_free(&mdns_snapshot_sem);
 #endif
-  mdns_lock();
+  NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
   mdns_release_memory();
   mdns_ready = false;
   mdns_notify_pending = false;
@@ -2609,7 +2584,7 @@ int MDNS_SetHostName(const char *hostname)
 {
   if (!mdns_valid_hostname(hostname)) return ERR_ARG;
   if (mdns_ensure_mutex() != ERR_OK) return ERR_MEM;
-  mdns_lock();
+  NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
   memcpy(mdns_config_hostname, hostname, strlen(hostname) + 1U);
   if (mdns_running && !mdns_stopping && mdns_active_host) {
     memcpy(mdns_active_host->name, hostname, strlen(hostname) + 1U);
@@ -2623,7 +2598,7 @@ int MDNS_SetHostTTL(u32_t dns_ttl)
 {
   if (!dns_ttl) return ERR_ARG;
   if (mdns_ensure_mutex() != ERR_OK) return ERR_MEM;
-  mdns_lock();
+  NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
   mdns_config_ttl = dns_ttl;
   if (mdns_running && !mdns_stopping && mdns_active_host) {
     mdns_active_host->dns_ttl = dns_ttl;
@@ -2639,7 +2614,7 @@ int MDNS_Init(void)
 {
   int rc = ERR_OK;
   if (mdns_ensure_mutex() != ERR_OK) return ERR_MEM;
-  mdns_lock();
+  NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
   if (mdns_running) {
     rc = mdns_stopping ? ERR_INPROGRESS : ERR_OK;
     goto done;
@@ -2684,7 +2659,7 @@ bool MDNS_IsReady(void)
 {
   bool ready;
   if (!mdns_mutex_created) return false;
-  mdns_lock();
+  NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
   ready = mdns_running && !mdns_stopping && mdns_ready;
   NeonRTOS_LockObjUnlock(&mdns_mutex);
   return ready;
@@ -2693,7 +2668,7 @@ bool MDNS_IsReady(void)
 void MDNS_Send_Notify(void)
 {
   if (!mdns_mutex_created) return;
-  mdns_lock();
+  NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
   if (mdns_running && !mdns_stopping) mdns_notify_pending = true;
   NeonRTOS_LockObjUnlock(&mdns_mutex);
 }
@@ -2702,7 +2677,7 @@ int MDNS_DeInit(void)
 {
   u32_t start;
   if (!mdns_mutex_created) return ERR_OK;
-  mdns_lock();
+  NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
   if (!mdns_running) {
     NeonRTOS_LockObjUnlock(&mdns_mutex);
     return ERR_OK;
@@ -2710,14 +2685,14 @@ int MDNS_DeInit(void)
   mdns_stopping = true;
   mdns_ready = false;
   NeonRTOS_LockObjUnlock(&mdns_mutex);
-  start = sys_now();
+  start = NeonRTOS_Millis();
   for (;;) {
     bool running;
-    mdns_lock();
+    NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
     running = mdns_running;
     NeonRTOS_LockObjUnlock(&mdns_mutex);
     if (!running) return ERR_OK;
-    if ((u32_t)(sys_now() - start) >= MDNS_STOP_TIMEOUT_MS) return ERR_TIMEOUT;
+    if ((u32_t)(NeonRTOS_Millis() - start) >= MDNS_STOP_TIMEOUT_MS) return ERR_TIMEOUT;
     NeonRTOS_Sleep(10);
   }
 }
@@ -2753,7 +2728,7 @@ int MDNS_AddService(const char *name, const char *service, enum mdns_sd_proto pr
       (proto != DNSSD_PROTO_TCP && proto != DNSSD_PROTO_UDP)) return ERR_ARG;
 
   if (!mdns_mutex_created) return ERR_IF;
-  mdns_lock();
+  NeonRTOS_LockObjLock(&mdns_mutex, NEONRT_WAIT_FOREVER);
   if (!mdns_running || mdns_stopping || !mdns_active_host) {
     rc = ERR_IF;
     goto done;

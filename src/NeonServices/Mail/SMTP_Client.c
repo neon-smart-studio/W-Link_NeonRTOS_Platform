@@ -1253,6 +1253,8 @@ Mail_OpResult SMTP_Connect(SMTP_Client *client, const char *host, uint16_t port,
     r = SMTP_DoConnect(client, host, port, helo);
     if (r < Mail_OK)
     {
+        NeonRTOS_LockObjUnlock(&client->gate);
+        
         return r;
     }
 

@@ -4,12 +4,13 @@
 
 #include "Utils/cJSON/cJSON.h"
 
+#define TELNET_PORT                           23
+
+#define TELNETD_MAX_CLIENTS                   5
+
 typedef struct Telnetd_Client_Connection Telnetd_Client_Connection;
 
 typedef void(*Telnetd_On_Client_Message_CB)(Telnetd_Client_Connection* conn, uint8_t* msg, uint16_t len);
-
-uint16_t Size_Of_Telnetd_Client_Connection_Obj();
-uint16_t Size_Of_Telnet_Client_Conn_Server_Session_Obj();
 
 int Telnetd_Init();
 

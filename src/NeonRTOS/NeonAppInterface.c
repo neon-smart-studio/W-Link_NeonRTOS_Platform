@@ -523,11 +523,16 @@ int Network_On_GET_Callback(App_Interface_Protocol protocol, cJSON *in_json, cJS
 static void MDNS_HTTP_TXT_Callback(struct mdns_service *service,
                                    void *txt_userdata)
 {
-    (void)txt_userdata;
-
     MDNS_AddServiceTxtItem(service, "path=/",
                            strlen("path=/"));
 
+    MDNS_AddServiceTxtItem(service, "version=" USER_APP_VERSION,
+                           strlen("version=" USER_APP_VERSION));
+}
+
+static void MDNS_TELNET_TXT_Callback(struct mdns_service *service,
+                                   void *txt_userdata)
+{
     MDNS_AddServiceTxtItem(service, "version=" USER_APP_VERSION,
                            strlen("version=" USER_APP_VERSION));
 }
@@ -561,7 +566,17 @@ void Init_Thread(void* p)
                         MDNS_HTTP_TXT_Callback,
                         NULL);
 
+    MDNS_AddService(USER_APP_MODEL_NAME,
+                        "_telnet",
+                        DNSSD_PROTO_TCP,
+                        TELNET_PORT,
+                        4500,
+                        MDNS_TELNET_TXT_Callback,
+                        NULL);
+
     Telnetd_Init();
+
+    //SNTP_Init();
 
     Register_Neon_APP_Interface_Msg_CallBack("Network", Network_On_POST_Callback, Network_On_GET_Callback);
 #endif //CONFIG_SUPPORT_INTERNET

@@ -251,7 +251,6 @@ void Telnetd_Task(void* param)
       Telnetd_Socket = socket(AF_INET, SOCK_STREAM, 0);
       if (Telnetd_Socket < 0)
       {
-            close(Telnetd_Socket);
             NeonRTOS_TaskDelete(NULL);
             return;
       }

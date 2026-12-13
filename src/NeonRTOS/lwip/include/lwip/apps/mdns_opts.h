@@ -57,7 +57,7 @@
 
 /** The maximum number of services per netif */
 #ifndef MDNS_MAX_SERVICES
-#define MDNS_MAX_SERVICES               1
+#define MDNS_MAX_SERVICES               10
 #endif
 
 /** The minimum delay between probes in ms. RFC 6762 require 250ms.

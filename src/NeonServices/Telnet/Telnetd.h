@@ -6,8 +6,6 @@
 
 typedef struct Telnetd_Client_Connection Telnetd_Client_Connection;
 
-typedef void(*Telnetd_On_Client_Connect_CB)(Telnetd_Client_Connection* conn);
-typedef void(*Telnetd_On_Client_Disconnect_CB)(Telnetd_Client_Connection* conn);
 typedef void(*Telnetd_On_Client_Message_CB)(Telnetd_Client_Connection* conn, uint8_t* msg, uint16_t len);
 
 uint16_t Size_Of_Telnetd_Client_Connection_Obj();
@@ -15,8 +13,6 @@ uint16_t Size_Of_Telnet_Client_Conn_Server_Session_Obj();
 
 int Telnetd_Init();
 
-void Telnetd_Register_OnClientConnectCallback(Telnetd_On_Client_Connect_CB cb);
-void Telnetd_Register_OnClientDisconnectCallback(Telnetd_On_Client_Disconnect_CB cb);
 void Telnetd_Register_OnClientMessageCallback(Telnetd_On_Client_Message_CB cb);
 void Telnetd_Remove_Client(Telnetd_Client_Connection* conn_client);
 Telnetd_Client_Connection* Telnetd_Get_Client_Conn_Session_By_Addr(ip_addr_t* client_ip);

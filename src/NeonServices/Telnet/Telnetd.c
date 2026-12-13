@@ -531,7 +531,7 @@ void Telnetd_Task(void* param)
                         else{
                               if(Telnetd_On_Client_Message_CallBack!=NULL)
                               {
-                                    Telnetd_On_Client_Message_CallBack(&Telnetd_Client_List[i], telnetd_dat_buf, recv_len);
+                                    Telnetd_On_Client_Message_CallBack(Telnetd_Client_List[i], telnetd_dat_buf, recv_len);
                               }
                         }
                   }

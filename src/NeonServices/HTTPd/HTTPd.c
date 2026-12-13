@@ -2309,7 +2309,6 @@ void HTTP_Server_Task(void *pvParameters)
                         int recvBlockTime = HTTPD_RECV_BLOCK_INTERVAL;
 
                         ret = setsockopt(current_http_socketID, SOL_SOCKET, SO_RCVTIMEO, &recvBlockTime, sizeof(recvBlockTime));
-
                         if(ret < 0)
                         { 
                                 HTTPd_WebSocketd_Client_List[client_index]->connection_destruct_flag = true;
@@ -2379,12 +2378,14 @@ void HTTP_Server_Task(void *pvParameters)
                                         {
                                                 ret = getsockopt(HTTPd_WebSocketd_Client_List[i]->socket_id, SOL_SOCKET, SO_ERROR, &socket_errno, &socket_errno_optlen);
 
-                                                if (ret < 0 || HTTPd_WebSocketd_Client_List[i]->connection_destruct_flag) {
+                                                if (ret < 0 || HTTPd_WebSocketd_Client_List[i]->connection_destruct_flag)
+                                                {
                                                         client_close = true;
                                                         break;
                                                 }
 
-                                                if (socket_errno == EAGAIN || socket_errno == EWOULDBLOCK || socket_errno == 0) {
+                                                if (socket_errno == EAGAIN || socket_errno == EWOULDBLOCK || socket_errno == 0)
+                                                {
                                                         client_skip = true;
                                                         break;
                                                 }
@@ -2424,6 +2425,7 @@ void HTTP_Server_Task(void *pvParameters)
                                         mem_Free(http_cmd_buf);
                                         
                                         HTTPd_WebSocketd_Client_List[i]->connection_destruct_flag = true;
+                                        
                                         continue;
                                 }
                                 

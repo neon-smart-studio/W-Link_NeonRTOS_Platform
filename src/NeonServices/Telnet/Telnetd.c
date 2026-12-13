@@ -108,9 +108,9 @@ static void Telnetd_Release_Client(uint8_t client_index)
 static uint8_t GetNumOfTelnetdClient()
 {
 	uint8_t current_telnet_client = 0;
-	for (uint8_t k = 0;k < TELNETD_MAX_CLIENTS; k++)
+	for (uint8_t i = 0;i < TELNETD_MAX_CLIENTS; i++)
 	{
-		if (Telnetd_Client_List[k]==NULL)
+		if (Telnetd_Client_List[i]==NULL)
 		{
 			continue;
 		}
@@ -145,6 +145,11 @@ Telnetd_Client_Connection* Telnetd_Get_Client_Conn_Session_By_Addr(ip_addr_t* cl
       
       for(uint8_t i = 0; i<TELNETD_MAX_CLIENTS; i++)
       {
+		if (Telnetd_Client_List[i]==NULL)
+		{
+			continue;
+		}
+
             client_sockaddr_in = (struct sockaddr_in*)&Telnetd_Client_List[i]->client_socket_addr;
             
             if(client_ip->addr == htonl(client_sockaddr_in->sin_addr.s_addr))
@@ -418,7 +423,6 @@ void Telnetd_Task(void* param)
                   if (Telnetd_Client_List[i]->connection_destruct_flag == true)
                   {
                           Telnetd_Client_List[i]->connection_destruct_flag = false;
-                          close(Telnetd_Client_List[i]->socket_id);
                           Telnetd_Release_Client(i);
                           continue;
                   }
@@ -432,30 +436,66 @@ void Telnetd_Task(void* param)
                   memset(telnetd_dat_buf, 0, TELNET_SERVER_DAT_BUF_SIZE);
                   
                   uint16_t recv_len = 0;
-                  do{
-                      ret = recv(Telnetd_Client_List[i]->socket_id, &telnetd_dat_buf[recv_len], 1, 0);
-                      
-                      if (ret <= 0)
-                      {
-                              ret = getsockopt(Telnetd_Client_List[i]->socket_id, SOL_SOCKET, SO_ERROR, &socket_errno, &socket_errno_optlen);
-                              if(ret<0)
-                              {
-                                      Telnetd_Client_List[i]->connection_destruct_flag = true;
-                              }
-                              
-                              if(socket_errno == EAGAIN)
-                              {
-                                      continue;
-                              }
-                              
-                              Telnetd_Client_List[i]->connection_destruct_flag = true;
 
+                  bool client_close = false;
+                  bool client_skip = false;
+
+                  do {
+                        int remain = TELNET_SERVER_DAT_BUF_SIZE - recv_len - 1;
+
+                        if (remain <= 0)
+                        {
+                              client_close = true;
                               break;
-                      }
-                      
-                      recv_len+=ret;
+                        }
+
+                        ret = recv(Telnetd_Client_List[i]->socket_id, &telnetd_dat_buf[recv_len], remain, 0);
+
+                        if (ret < 0)
+                        {
+                              ret = getsockopt(Telnetd_Client_List[i]->socket_id, SOL_SOCKET, SO_ERROR, &socket_errno, &socket_errno_optlen);
+
+                              if (ret < 0 || Telnetd_Client_List[i]->connection_destruct_flag)
+                              {
+                                    client_close = true;
+                                    break;
+                              }
+
+                              if (socket_errno == EAGAIN || socket_errno == EWOULDBLOCK || socket_errno == 0)
+                              {
+                                    client_skip = true;
+                                    break;
+                              }
+
+                              client_close = true;
+                              break;
+                        }
+
+                        if (ret == 0) {
+                              client_close = true;
+                              break;
+                        }
+
+                        recv_len += ret;
+                        telnetd_dat_buf[recv_len] = '\0';
+
+                  } while ((uint8_t *)strstr((char *)telnetd_dat_buf, "\r\n") == NULL);
+
+                  if(client_skip)
+                  {
+                        mem_Free(telnetd_dat_buf);
+                        
+                        continue;
                   }
-                  while((uint8_t*)strstr((char*)telnetd_dat_buf, "\r\n")==NULL && recv_len<TELNET_SERVER_DAT_BUF_SIZE);
+                  
+                  if(client_close)
+                  {
+                        mem_Free(telnetd_dat_buf);
+                        
+                        Telnetd_Client_List[i]->connection_destruct_flag = true;
+
+                        continue;
+                  }
                   
                   if(recv_len>0)
                   {
@@ -476,7 +516,7 @@ void Telnetd_Task(void* param)
                               uint8_t* telnetd_dat_buf_ptr = telnetd_dat_buf+strlen(Telnet_Ping_Command);
                               if(strncmp((const char*)telnetd_dat_buf_ptr, "\r\n", strlen("\r\n"))==0)
                               {
-                                    Telnetd_Send_Msg(&Telnetd_Client_List[i], (uint8_t*)Telnet_Pong_Command, strlen(Telnet_Pong_Command), true);
+                                    Telnetd_Send_Msg(Telnetd_Client_List[i], (uint8_t*)Telnet_Pong_Command, strlen(Telnet_Pong_Command), true);
                               }
                         }
                         //found log command

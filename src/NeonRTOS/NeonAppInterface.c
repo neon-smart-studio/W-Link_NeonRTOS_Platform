@@ -17,6 +17,7 @@
 #include "NeonServices/SSDP/SSDP.h"
 #include "NeonServices/mDNS/mDNS.h"
 #include "NeonServices/Telnet/Telnetd.h"
+#include "NeonServices/SNTP/SNTP.h"
 
 #include "NeonAppInterface.h"
 
@@ -338,7 +339,6 @@ static int Process_WebSocket_Post_Message(const char* msg_topic, cJSON* message)
 static int Process_WebSocket_Get_Message(const char* msg_topic, cJSON* message, cJSON* rsp_json)
 {
         int status = -1;
-        bool match_cmd;
         
         status = -1;
         
@@ -576,7 +576,7 @@ void Init_Thread(void* p)
 
     Telnetd_Init();
 
-    //SNTP_Init();
+    SNTP_Init();
 
     Register_Neon_APP_Interface_Msg_CallBack("Network", Network_On_POST_Callback, Network_On_GET_Callback);
 #endif //CONFIG_SUPPORT_INTERNET

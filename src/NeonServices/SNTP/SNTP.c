@@ -6,6 +6,7 @@
 #include "string.h"
 
 #include "lwip/opt.h"
+#include "lwip/dns.h"
 
 #include "lwip/ip_addr.h"
 #include "lwip/udp.h"
@@ -16,6 +17,7 @@
 #include "SNTP.h"
 
 #include "NeonRTOS.h"
+#include "NeonTCPIP.h"
 
 #define SNTP_TASK_STACK_SIZE    2048
 #define SNTP_TASK_PRIORITY      4
@@ -61,7 +63,7 @@
 #define DIFF_SEC_1900_1970         (2208988800UL)
 
 PACK_STRUCT_BEGIN
-struct sntp_msg {
+typedef struct SNTP_Msg {
         PACK_STRUCT_FIELD(uint8_t li_vn_mode);
         PACK_STRUCT_FIELD(uint8_t stratum);
         PACK_STRUCT_FIELD(uint8_t poll);
@@ -73,7 +75,7 @@ struct sntp_msg {
         PACK_STRUCT_FIELD(uint32_t originate_timestamp[2]);
         PACK_STRUCT_FIELD(uint32_t receive_timestamp[2]);
         PACK_STRUCT_FIELD(uint32_t transmit_timestamp[2]);
-} PACK_STRUCT_STRUCT;
+} PACK_STRUCT_STRUCT SNTP_Msg;
 PACK_STRUCT_END
 
 const char SNTP_Server_URL_List[SNTP_NUM_SERVERS_SUPPORTED][SNTP_SERVER_URL_LEN] = {
@@ -123,7 +125,7 @@ void SNTP_Register_On_Time_Update_Callback(SNTP_On_Time_Update_CB cb)
 void SNTP_Task(void *p)
 {
         int32_t ret;
-        
+
 	int SNTP_Socket_ID = -1;
         ip_addr_t sntp_server_address;
 
@@ -159,13 +161,18 @@ void SNTP_Task(void *p)
                 
         while(1)
         {
-                err_t err;
+                while(NeonTCPIP_Get_DHCP_State()!=DHCP_ADDRESS_ASSIGNED)
+                {
+                        NeonRTOS_Sleep(1000);
+                }
 
                 if (!SNTP_Found_Server)
                 {
+                        SNTP_Current_Server_Index = 0;
+
                         do
                         {
-                                err = dns_gethostbyname(SNTP_Server_URL_List[SNTP_Current_Server_Index], &sntp_server_address, SNTP_DNS_Found, NULL);
+                                err_t err = dns_gethostbyname(SNTP_Server_URL_List[SNTP_Current_Server_Index], &sntp_server_address, SNTP_DNS_Found, NULL);
                                 if (err == ERR_INPROGRESS)
                                 {
                                         if (NeonRTOS_MsgQRead(&DnsFoundIp_Queue_Handle, &sntp_server_address, 5000)==NeonRTOS_OK)
@@ -197,7 +204,7 @@ void SNTP_Task(void *p)
                         server.sin_family      = AF_INET;
                         server.sin_port        = PP_HTONS(SNTP_PORT);
                     
-                        struct sntp_msg sntpmsg;
+                        SNTP_Msg sntpmsg;
                         socklen_t msg_len;
                         
                         server.sin_addr.s_addr = ip_2_ip4(&sntp_server_address)->addr;    
@@ -245,22 +252,33 @@ void SNTP_Task(void *p)
                         time_t t = (ntohl(sntpmsg.receive_timestamp[0]) - DIFF_SEC_1900_1970);
 
                         u32_t us = ntohl(sntpmsg.receive_timestamp[1]) / 4295;
+                        
+                        UART_Printf("SNTP: Time Updated: %d.%d\n", t, us);
 
                         if(SNTP_On_Update_Time_CallBack!=NULL)
                         {
                                 SNTP_On_Update_Time_CallBack(t, us);
                         }
                         
-                        while ((NeonRTOS_Millis() - last_update_time) >= SNTP_UPDATE_INTERVAL)
+                        while ((NeonRTOS_Millis() - last_update_time) < SNTP_UPDATE_INTERVAL)
                         {
                                 NeonRTOS_Sleep(1000);
-                                break;
+                                
+                                if(NeonTCPIP_Get_DHCP_State()!=DHCP_ADDRESS_ASSIGNED)
+                                {
+                                        SNTP_Found_Server = false;
+
+                                        break;
+                                }
                         }
                 }
-                
-                close(SNTP_Socket_ID);
         }
         
+        if(SNTP_Socket_ID>=0)
+        {
+                close(SNTP_Socket_ID);
+        }
+
 	NeonRTOS_TaskDelete(NULL);
 }
 

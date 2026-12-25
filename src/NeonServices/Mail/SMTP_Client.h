@@ -34,6 +34,7 @@ typedef struct
 } Mail_Message;
 
 typedef struct SMTP_Client SMTP_Client;
+SMTP_Client *SMTP_EventClient(void);
 
 /* Zero-initialize caller-owned client storage before use. Init/DeInit require exclusive lifecycle
  * ownership; do not copy a client and destroy it via multiple aliases.
@@ -41,10 +42,16 @@ typedef struct SMTP_Client SMTP_Client;
  * Each client owns its own socket and buffers. Concurrent or recursive
  * operations on the same client return Mail_MutexTimeout. Different clients
  * may run independently. Caller data remains valid until return.
- * Plaintext protocol; no TLS. */
+ * TLS 1.2+ with mandatory CA and hostname verification. Before connecting,
+ * configure a trusted CA (PEM including final NUL, or DER exact length).
+ * CA bytes must remain valid until replaced or DeInit. port=0 uses default.
+ * Connect() auto-selects TLS mode; ConnectEx() allows explicit selection. */
 Mail_OpResult SMTP_Init(SMTP_Client *client);
 Mail_OpResult SMTP_DeInit(SMTP_Client *client);
+Mail_OpResult SMTP_SetTLSCA(SMTP_Client *client, const uint8_t *ca, size_t len);
+Mail_OpResult SMTP_GetTLSDiagnostics(SMTP_Client *client, Mail_TLS_Diagnostics *diagnostic);
 Mail_OpResult SMTP_Connect(SMTP_Client *client, const char *host, uint16_t port, const char *helo);
+Mail_OpResult SMTP_ConnectEx(SMTP_Client *client, const char *host, uint16_t port, const char *helo, Mail_TLSMode mode);
 Mail_OpResult SMTP_Disconnect(SMTP_Client *client);
 Mail_OpResult SMTP_Login(SMTP_Client *client, const char *user, const char *password);
 Mail_OpResult SMTP_AuthLogin(SMTP_Client *client, const char *user, const char *password);

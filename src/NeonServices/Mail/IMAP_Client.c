@@ -1,5 +1,6 @@
 
 #include "IMAP_Client.h"
+#include "Mail_TLS.h"
 #include "NeonRTOS.h"
 #include <string.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@
 struct IMAP_Client
 {
     int socket_id;
+    Mail_TLS tls;
     NeonRTOS_LockObj_t gate;
     size_t rx_pos;
     size_t rx_end;
@@ -108,6 +110,7 @@ static Mail_OpResult IMAP_Close_Socket(IMAP_Client *client)
 
     if (client->socket_id >= 0)
     {
+        Mail_TLS_Close(&client->tls);
         close(client->socket_id);
     }
 
@@ -147,16 +150,7 @@ static Mail_OpResult IMAP_Socket_Write(IMAP_Client *client, const void *data, si
     {
         size_t chunk = len > 4096 ? 4096 : len;
 
-#ifdef MSG_NOSIGNAL
-        int n = send(client->socket_id, p, chunk, MSG_NOSIGNAL);
-#else
-        int n = send(client->socket_id, p, chunk, 0);
-#endif
-
-        if (n < 0 && errno == EINTR)
-        {
-            continue;
-        }
+        int n = Mail_TLS_Write(&client->tls, client->socket_id, p, chunk);
 
         if (n <= 0)
         {
@@ -199,11 +193,7 @@ static Mail_OpResult IMAP_Socket_Read(IMAP_Client *client, void *data, size_t le
     {
         if (client->rx_pos == client->rx_end)
         {
-            int n;
-            do
-            {
-                n = recv(client->socket_id, client->rx, sizeof client->rx, 0);
-            } while (n < 0 && errno == EINTR);
+            int n = Mail_TLS_Read(&client->tls, client->socket_id, client->rx, sizeof client->rx);
 
             if (n <= 0)
             {
@@ -485,11 +475,6 @@ static Mail_OpResult IMAP_Receive(IMAP_Client *client, const char *tag, IMAP_Cal
         return Mail_InvalidParameter;
     }
 
-    if (ctx == NULL)
-    {
-        return Mail_InvalidParameter;
-    }
-
     size_t tn = strlen(tag);
     int tail = 0;
     
@@ -607,57 +592,123 @@ static Mail_OpResult IMAP_Receive(IMAP_Client *client, const char *tag, IMAP_Cal
     }
 }
 
-static Mail_OpResult IMAP_DoConnect(IMAP_Client *client, const char *host, uint16_t port)
+static Mail_OpResult IMAP_DoConnect(IMAP_Client *client, const char *host, uint16_t port, Mail_TLSMode mode)
 {
-    if (client == NULL)
+    if (client == NULL || !Mail_SafeLine(host) || !*host)
     {
         return Mail_InvalidParameter;
     }
-
-    if (host == NULL)
+    if (mode != Mail_TLS_Auto && mode != Mail_TLS_Implicit && mode != Mail_TLS_StartTLS)
     {
         return Mail_InvalidParameter;
+    }
+    if (client->socket_id >= 0)
+    {
+        return Mail_InvalidState;
+    }
+
+    memset(&client->tls.diagnostic, 0, sizeof(client->tls.diagnostic));
+    if (client->tls.ca == NULL || client->tls.ca_len == 0)
+    {
+        return Mail_TLS_ConfigError;
     }
 
     if (port == 0)
     {
-        return Mail_InvalidParameter;
+        port = mode == Mail_TLS_StartTLS ? MAIL_IMAP_STARTTLS_PORT : MAIL_IMAP_PORT;
+    }
+    if (mode == Mail_TLS_Auto)
+    {
+        mode = port == MAIL_IMAP_STARTTLS_PORT ? Mail_TLS_StartTLS : Mail_TLS_Implicit;
     }
 
-    Mail_OpResult r;
-    
-    r = IMAP_Open_Socket(client, host, port ? port : MAIL_IMAP_PORT);
+    Mail_OpResult r = IMAP_Open_Socket(client, host, port);
     if (r < Mail_OK)
     {
         return r;
     }
 
+    client->tls.allow_cleartext = mode == Mail_TLS_StartTLS;
+
     client->tag = 0;
+
+    /* IMAPS (993): TLS first, then read the IMAP greeting. */
+    if (mode == Mail_TLS_Implicit)
+    {
+        r = Mail_TLS_Start(&client->tls, client->socket_id, host);
+        if (r < Mail_OK)
+        {
+            goto failed;
+        }
+    }
 
     r = IMAP_Socket_Line(client, client->response, sizeof client->response);
     if (r < Mail_OK)
     {
-        IMAP_Close_Socket(client);
-        return r;
+        goto failed;
     }
 
-    if (!strncmp(client->response, "* ", 2))
+    if (strncmp(client->response, "* ", 2) != 0)
     {
-        if (IMAP_Atom(client->response + 2, "OK"))
-        {
-            client->state = IMAP_State_NotAuthenticated;
-            return Mail_OK;
-        }
-        if (IMAP_Atom(client->response + 2, "PREAUTH"))
-        {
-            client->state = IMAP_State_Authenticated;
-            return Mail_OK;
-        }
+        r = Mail_ProtocolError;
+        goto failed;
     }
 
-    IMAP_Close_Socket(client);
+    if (IMAP_Atom(client->response + 2, "PREAUTH"))
+    {
+        /* Never trust a plaintext PREAUTH greeting. STARTTLS is legal only
+         * in the not-authenticated state. */
+        if (mode != Mail_TLS_Implicit)
+        {
+            r = Mail_TLS_Error;
+            goto failed;
+        }
+        client->state = IMAP_State_Authenticated;
+        return Mail_OK;
+    }
 
-    return Mail_ServerError;
+    if (!IMAP_Atom(client->response + 2, "OK"))
+    {
+        r = Mail_ServerError;
+        goto failed;
+    }
+
+    client->state = IMAP_State_NotAuthenticated;
+
+    if (mode == Mail_TLS_StartTLS)
+    {
+        char tag[16];
+
+        r = IMAP_Start(client, "STARTTLS", tag, sizeof tag);
+        if (r < Mail_OK)
+        {
+            goto failed;
+        }
+        r = IMAP_Receive(client, tag, NULL, NULL, 0, 0);
+        if (r < Mail_OK)
+        {
+            goto failed;
+        }
+        if (client->rx_pos != client->rx_end)
+        {
+            r = Mail_ProtocolError;
+            goto failed;
+        }
+
+        client->rx_pos = client->rx_end = 0;
+        r = Mail_TLS_Start(&client->tls, client->socket_id, host);
+        if (r < Mail_OK)
+        {
+            goto failed;
+        }
+        /* No pre-TLS capabilities are cached. State remains NotAuthenticated. */
+    }
+
+    return Mail_OK;
+
+failed:
+    IMAP_Close_Socket(client);
+    return r;
 }
 
 static Mail_OpResult IMAP_DoCommand(IMAP_Client *client, const char *cmd, IMAP_Callback cb, void *ctx)
@@ -672,9 +723,9 @@ static Mail_OpResult IMAP_DoCommand(IMAP_Client *client, const char *cmd, IMAP_C
         return Mail_InvalidParameter;
     }
 
-    if (ctx == NULL)
+    if (!Mail_TLS_IsActive(&client->tls))
     {
-        return Mail_InvalidParameter;
+        return Mail_InvalidState;
     }
 
     char tag[16];
@@ -715,7 +766,7 @@ static Mail_OpResult IMAP_DoLogin(IMAP_Client *client, const char *user, const c
 
     char u[MAIL_LINE_SIZE], p[MAIL_LINE_SIZE], cmd[MAIL_LINE_SIZE];
 
-    if (client->state != IMAP_State_NotAuthenticated)
+    if (client->state != IMAP_State_NotAuthenticated || !Mail_TLS_IsActive(&client->tls))
     {
         return Mail_InvalidState;
     }
@@ -866,7 +917,7 @@ static Mail_OpResult IMAP_DoAppend(IMAP_Client *client, const char *mailbox, con
         return r;
     }
 
-    r = IMAP_Socket_Write(client, msg, len);
+    r = len ? IMAP_Socket_Write(client, msg, len) : Mail_OK;
     if (r == Mail_OK)
     {
         r = IMAP_Socket_Write(client, "\r\n", 2);
@@ -990,25 +1041,53 @@ Mail_OpResult IMAP_DeInit(IMAP_Client *client)
     return Mail_OK;
 }
 
+Mail_OpResult IMAP_SetTLSCA(IMAP_Client *client, const uint8_t *ca, size_t len)
+{
+    Mail_OpResult r = IMAP_Enter(client);
+    if (r < Mail_OK)
+    {
+        return r;
+    }
+
+    r = client->socket_id >= 0 ? Mail_InvalidState : Mail_TLS_SetCA(&client->tls, ca, len);
+    NeonRTOS_LockObjUnlock(&client->gate);
+    return r;
+}
+
+Mail_OpResult IMAP_GetTLSDiagnostics(IMAP_Client *client, Mail_TLS_Diagnostics *diagnostic)
+{
+    if (diagnostic == NULL)
+    {
+        return Mail_InvalidParameter;
+    }
+
+    Mail_OpResult r = IMAP_Enter(client);
+    if (r < Mail_OK)
+    {
+        return r;
+    }
+
+    *diagnostic = client->tls.diagnostic;
+    NeonRTOS_LockObjUnlock(&client->gate);
+    return Mail_OK;
+}
+
 Mail_OpResult IMAP_Connect(IMAP_Client *client, const char *host, uint16_t port)
 {
-    Mail_OpResult r;
+    return IMAP_ConnectEx(client, host, port, Mail_TLS_Auto);
+}
 
-    r = IMAP_Enter(client);
+Mail_OpResult IMAP_ConnectEx(IMAP_Client *client, const char *host, uint16_t port, Mail_TLSMode mode)
+{
+    Mail_OpResult r = IMAP_Enter(client);
     if (r < Mail_OK)
     {
         return r;
     }
 
-    r = IMAP_DoConnect(client, host, port);
-    if (r < Mail_OK)
-    {
-        return r;
-    }
-
+    r = IMAP_DoConnect(client, host, port, mode);
     NeonRTOS_LockObjUnlock(&client->gate);
-
-    return Mail_OK;
+    return r;
 }
 
 Mail_OpResult IMAP_Disconnect(IMAP_Client *client)
@@ -1242,4 +1321,33 @@ Mail_OpResult IMAP_Close(IMAP_Client *client)
     NeonRTOS_LockObjUnlock(&client->gate);
 
     return Mail_OK;
+}
+
+/* Optional factory for the opaque public client type. */
+IMAP_Client *IMAP_Create(void)
+{
+    IMAP_Client *client = mem_Malloc(sizeof(*client));
+    if (client == NULL)
+    {
+        return NULL;
+    }
+
+    memset(client, 0, sizeof(*client));
+    if (IMAP_Init(client) != Mail_OK)
+    {
+        mem_Free(client);
+        return NULL;
+    }
+
+    return client;
+}
+
+Mail_OpResult IMAP_Destroy(IMAP_Client *client)
+{
+    Mail_OpResult r = IMAP_DeInit(client);
+    if (r == Mail_OK)
+    {
+        mem_Free(client);
+    }
+    return r;
 }

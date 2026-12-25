@@ -1,7 +1,10 @@
 #include "SMTP_Client.h"
+#include "Mail_TLS.h"
+#include "Utils/Base64/Base64.h"
 #include "NeonRTOS.h"
 #include <string.h>
 #include <stdio.h>
+#include <ctype.h>
 
 #include <stdarg.h>
 #include <errno.h>
@@ -13,12 +16,14 @@
 struct SMTP_Client
 {
     int socket_id;
+    Mail_TLS tls;
     NeonRTOS_LockObj_t gate;
     size_t rx_pos;
     size_t rx_end;
     uint8_t rx[MAIL_RX_SIZE];
     int ready;
     int last_code;
+    bool starttls_advertised;
     char response[MAIL_LINE_SIZE];
     char tx[MAIL_LINE_SIZE];
 };
@@ -114,12 +119,14 @@ static Mail_OpResult SMTP_Close_Socket(SMTP_Client *client)
 
     if (client->socket_id >= 0)
     {
+        Mail_TLS_Close(&client->tls);
         close(client->socket_id);
     }
     client->socket_id = -1;
     client->rx_pos = 0;
     client->rx_end = 0;
     client->ready = 0;
+    client->starttls_advertised = false;
     return Mail_OK;
 }
 
@@ -151,16 +158,7 @@ static Mail_OpResult SMTP_Socket_Write(SMTP_Client *client, const void *data, si
     {
         size_t chunk = len > 4096 ? 4096 : len;
 
-#ifdef MSG_NOSIGNAL
-        int n = send(client->socket_id, p, chunk, MSG_NOSIGNAL);
-#else
-        int n = send(client->socket_id, p, chunk, 0);
-#endif
-
-        if (n < 0 && errno == EINTR)
-        {
-            continue;
-        }
+        int n = Mail_TLS_Write(&client->tls, client->socket_id, p, chunk);
 
         if (n <= 0)
         {
@@ -203,11 +201,8 @@ static Mail_OpResult SMTP_Socket_Read(SMTP_Client *client, void *data, size_t le
     {
         if (client->rx_pos == client->rx_end)
         {
-            int n;
-            do
-            {
-                n = recv(client->socket_id, client->rx, sizeof client->rx, 0);
-            } while (n < 0 && errno == EINTR);
+            int n = Mail_TLS_Read(&client->tls, client->socket_id, client->rx, sizeof client->rx);
+
             if (n <= 0)
             {
                 SMTP_Close_Socket(client);
@@ -316,6 +311,7 @@ static Mail_OpResult SMTP_Reply(SMTP_Client *client, int *p_code)
     }
 
     int code = -1;
+    client->starttls_advertised = false;
 
     for (;;)
     {
@@ -341,6 +337,23 @@ static Mail_OpResult SMTP_Reply(SMTP_Client *client, int *p_code)
 
         code = n;
         client->last_code = n;
+
+        if (n == 250 && (s[3] == '-' || s[3] == ' '))
+        {
+            static const char keyword[] = "STARTTLS";
+            size_t i = 0;
+            const char *extension = s + 4;
+            while (keyword[i] && extension[i] &&
+                   toupper((unsigned char)extension[i]) == keyword[i])
+            {
+                ++i;
+            }
+            if (!keyword[i] &&
+                (extension[i] == 0 || extension[i] == ' ' || extension[i] == '\t'))
+            {
+                client->starttls_advertised = true;
+            }
+        }
 
         if (!s[3] || s[3] == ' ')
         {
@@ -389,78 +402,128 @@ static Mail_OpResult SMTP_Command(SMTP_Client *client, const char *fmt, const ch
     return SMTP_Reply(client, p_code);
 }
 
-static Mail_OpResult SMTP_DoConnect(SMTP_Client *client, const char *host, uint16_t port, const char *helo)
+static Mail_OpResult SMTP_DoConnect(SMTP_Client *client, const char *host, uint16_t port, const char *helo, Mail_TLSMode mode)
 {
-    if (client == NULL)
+    if (client == NULL || !Mail_SafeLine(host) || !*host ||
+        !Mail_SafeLine(helo) || !*helo)
     {
         return Mail_InvalidParameter;
     }
-
-    if (host == NULL)
+    if (mode != Mail_TLS_Auto && mode != Mail_TLS_Implicit && mode != Mail_TLS_StartTLS)
     {
         return Mail_InvalidParameter;
+    }
+    if (client->socket_id >= 0)
+    {
+        return Mail_InvalidState;
+    }
+
+    memset(&client->tls.diagnostic, 0, sizeof(client->tls.diagnostic));
+    if (client->tls.ca == NULL || client->tls.ca_len == 0)
+    {
+        return Mail_TLS_ConfigError;
     }
 
     if (port == 0)
     {
-        return Mail_InvalidParameter;
+        port = mode == Mail_TLS_StartTLS ? MAIL_SMTP_STARTTLS_PORT : MAIL_SMTP_PORT;
     }
-
-    if (!Mail_SafeLine(helo) || !*helo)
+    if (mode == Mail_TLS_Auto)
     {
-        return Mail_InvalidParameter;
+        mode = (port == 25 || port == MAIL_SMTP_STARTTLS_PORT || port == 2525)
+               ? Mail_TLS_StartTLS : Mail_TLS_Implicit;
     }
 
-    Mail_OpResult r;
-
-    r = SMTP_Open_Socket(client, host, port ? port : MAIL_SMTP_PORT);
-    if(r < Mail_OK)
+    Mail_OpResult r = SMTP_Open_Socket(client, host, port);
+    if (r < Mail_OK)
     {
         return r;
     }
+
+    client->tls.allow_cleartext = mode == Mail_TLS_StartTLS;
 
     client->last_code = 0;
-
     int code = 0;
 
-    r = SMTP_Reply(client, &code);
-    if(r < Mail_OK)
+    /* Port 465 (implicit TLS): TLS handshake precedes server greeting. */
+    if (mode == Mail_TLS_Implicit)
     {
-        return r;
-    }
-
-    if (code != 220)
-    {
-        SMTP_Close_Socket(client);
-        return Mail_ServerError;
-    }
-    
-    r = SMTP_Command(client, "EHLO %s\r\n", helo, &code);
-    if(r < Mail_OK)
-    {
-        SMTP_Close_Socket(client);
-        return r;
-    }
-
-    if (code == 500 || code == 502 || code == 504)
-    {
-        r = SMTP_Command(client, "HELO %s\r\n", helo, &code);
-        if(r < Mail_OK)
+        r = Mail_TLS_Start(&client->tls, client->socket_id, host);
+        if (r < Mail_OK)
         {
-            SMTP_Close_Socket(client);
-            return r;
+            goto failed;
         }
     }
 
+    r = SMTP_Reply(client, &code);
+    if (r < Mail_OK)
+    {
+        goto failed;
+    }
+    if (code != 220)
+    {
+        r = Mail_ServerError;
+        goto failed;
+    }
+
+    r = SMTP_Command(client, "EHLO %s\r\n", helo, &code);
+    if (r < Mail_OK)
+    {
+        goto failed;
+    }
     if (code != 250)
     {
-        SMTP_Close_Socket(client);
-        return Mail_ServerError;
+        r = Mail_ServerError;
+        goto failed;
+    }
+
+    if (mode == Mail_TLS_StartTLS)
+    {
+        /* Mandatory upgrade: do not send AUTH or mail on a clear connection. */
+        if (!client->starttls_advertised)
+        {
+            r = Mail_TLS_Error;
+            goto failed;
+        }
+
+        r = SMTP_Command(client, "STARTTLS\r\n", "", &code);
+        if (r < Mail_OK)
+        {
+            goto failed;
+        }
+        if (code != 220 || client->rx_pos != client->rx_end)
+        {
+            r = code != 220 ? Mail_ServerError : Mail_ProtocolError;
+            goto failed;
+        }
+
+        client->rx_pos = client->rx_end = 0;
+        client->starttls_advertised = false;
+        r = Mail_TLS_Start(&client->tls, client->socket_id, host);
+        if (r < Mail_OK)
+        {
+            goto failed;
+        }
+
+        /* RFC 3207: discard pre-TLS capabilities and EHLO again. */
+        r = SMTP_Command(client, "EHLO %s\r\n", helo, &code);
+        if (r < Mail_OK)
+        {
+            goto failed;
+        }
+        if (code != 250)
+        {
+            r = Mail_ServerError;
+            goto failed;
+        }
     }
 
     client->ready = 1;
-
     return Mail_OK;
+
+failed:
+    SMTP_Close_Socket(client);
+    return r;
 }
 
 static Mail_OpResult SMTP_EncodeBase64(const void *input, size_t length, char *output, size_t capacity)
@@ -527,7 +590,7 @@ static Mail_OpResult SMTP_DoAuthLogin(SMTP_Client *client, const char *user, con
         return Mail_InvalidParameter;
     }
 
-    if (!client->ready)
+    if (!client->ready || !Mail_TLS_IsActive(&client->tls))
     {
         return Mail_InvalidState;
     }
@@ -625,7 +688,7 @@ static Mail_OpResult SMTP_Begin(SMTP_Client *client, const char *from, const cha
         return Mail_InvalidParameter;
     }
 
-    if (!client->ready)
+    if (!client->ready || !Mail_TLS_IsActive(&client->tls))
     {
         return Mail_InvalidState;
     }
@@ -945,20 +1008,6 @@ static Mail_OpResult SMTP_MIME_Write(SMTP_Data *stream, const Mail_Message *m)
         }
     }
 
-    if (utf)
-    {
-        size_t n = strlen(m->subject);
-        if (n > 45)
-        {
-            return Mail_ExceedLimit;
-        }
-        r = SMTP_EncodeBase64(m->subject, n, subject, sizeof subject);
-        if (r < Mail_OK)
-        {
-            return r;
-        }
-    }
-
     r = SMTP_DataPrintf(stream, "From: %s\r\nTo: %s\r\nDate: %s\r\n", m->from, m->to, m->date);
     if (r < Mail_OK)
     {
@@ -967,10 +1016,17 @@ static Mail_OpResult SMTP_MIME_Write(SMTP_Data *stream, const Mail_Message *m)
 
     if (utf)
     {
-        r = SMTP_DataPrintf(stream, "Subject: =?UTF-8?B?%s?=\r\n", subject);
-        if (r < Mail_OK)
-        {
-            return r;
+        const char *cursor=m->subject;
+        while(*cursor){
+            size_t n=strlen(cursor);
+            if(n>42)n=42;
+            while(n&&((unsigned char)cursor[n]&0xc0)==0x80)n--;
+            if(!n)return Mail_InvalidParameter;
+            r=SMTP_EncodeBase64(cursor,n,subject,sizeof subject);
+            if(r<Mail_OK)return r;
+            r=SMTP_DataPrintf(stream,"%s=?UTF-8?B?%s?=\r\n",cursor==m->subject?"Subject: ":" ",subject);
+            if(r<Mail_OK)return r;
+            cursor+=n;
         }
     }
     else
@@ -1240,27 +1296,53 @@ Mail_OpResult SMTP_DeInit(SMTP_Client *client)
     return Mail_OK;
 }
 
+Mail_OpResult SMTP_SetTLSCA(SMTP_Client *client, const uint8_t *ca, size_t len)
+{
+    Mail_OpResult r = SMTP_Enter(client);
+    if (r < Mail_OK)
+    {
+        return r;
+    }
+
+    r = client->socket_id >= 0 ? Mail_InvalidState : Mail_TLS_SetCA(&client->tls, ca, len);
+    NeonRTOS_LockObjUnlock(&client->gate);
+    return r;
+}
+
+Mail_OpResult SMTP_GetTLSDiagnostics(SMTP_Client *client, Mail_TLS_Diagnostics *diagnostic)
+{
+    if (diagnostic == NULL)
+    {
+        return Mail_InvalidParameter;
+    }
+
+    Mail_OpResult r = SMTP_Enter(client);
+    if (r < Mail_OK)
+    {
+        return r;
+    }
+
+    *diagnostic = client->tls.diagnostic;
+    NeonRTOS_LockObjUnlock(&client->gate);
+    return Mail_OK;
+}
+
 Mail_OpResult SMTP_Connect(SMTP_Client *client, const char *host, uint16_t port, const char *helo)
 {
-    Mail_OpResult r;
-    
-    r = SMTP_Enter(client);
+    return SMTP_ConnectEx(client, host, port, helo, Mail_TLS_Auto);
+}
+
+Mail_OpResult SMTP_ConnectEx(SMTP_Client *client, const char *host, uint16_t port, const char *helo, Mail_TLSMode mode)
+{
+    Mail_OpResult r = SMTP_Enter(client);
     if (r < Mail_OK)
     {
         return r;
     }
 
-    r = SMTP_DoConnect(client, host, port, helo);
-    if (r < Mail_OK)
-    {
-        NeonRTOS_LockObjUnlock(&client->gate);
-        
-        return r;
-    }
-
+    r = SMTP_DoConnect(client, host, port, helo, mode);
     NeonRTOS_LockObjUnlock(&client->gate);
-
-    return Mail_OK;
+    return r;
 }
 
 Mail_OpResult SMTP_Disconnect(SMTP_Client *client)
@@ -1425,4 +1507,13 @@ Mail_OpResult SMTP_GetLastCode(SMTP_Client *client, int *p_code)
     NeonRTOS_LockObjUnlock(&client->gate);
 
     return Mail_OK;
+}
+
+/* Single owner: Socket Event mail worker. Client layout stays private. */
+SMTP_Client *SMTP_EventClient(void){
+    SMTP_Client *client=mem_Malloc(sizeof(*client));
+    if(!client)return NULL;
+    memset(client,0,sizeof(*client));
+    if(SMTP_Init(client)==Mail_OK)return client;
+    mem_Free(client);return NULL;
 }

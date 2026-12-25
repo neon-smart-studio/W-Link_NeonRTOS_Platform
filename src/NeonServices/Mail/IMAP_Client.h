@@ -24,6 +24,10 @@ typedef Mail_OpResult (*IMAP_Callback)(void *ctx, IMAP_Event event, const uint8_
 
 typedef struct IMAP_Client IMAP_Client;
 
+/* Heap-owned client. Destroy requires exclusive ownership. */
+IMAP_Client *IMAP_Create(void);
+Mail_OpResult IMAP_Destroy(IMAP_Client *client);
+
 typedef enum
 {
     IMAP_State_Disconnected = 0,
@@ -38,10 +42,16 @@ typedef enum
  * Each client owns its own socket and buffers. Concurrent or recursive
  * operations on the same client return Mail_MutexTimeout. Different clients
  * may run independently. Caller data remains valid until return.
- * Plaintext protocol; no TLS. */
+ * TLS 1.2+ with mandatory CA and hostname verification. Before connecting,
+ * configure a trusted CA (PEM including final NUL, or DER exact length).
+ * CA bytes must remain valid until replaced or DeInit. port=0 uses default.
+ * Connect() auto-selects TLS mode; ConnectEx() allows explicit selection. */
 Mail_OpResult IMAP_Init(IMAP_Client *client);
 Mail_OpResult IMAP_DeInit(IMAP_Client *client);
+Mail_OpResult IMAP_SetTLSCA(IMAP_Client *client, const uint8_t *ca, size_t len);
+Mail_OpResult IMAP_GetTLSDiagnostics(IMAP_Client *client, Mail_TLS_Diagnostics *diagnostic);
 Mail_OpResult IMAP_Connect(IMAP_Client *client, const char *host, uint16_t port);
+Mail_OpResult IMAP_ConnectEx(IMAP_Client *client, const char *host, uint16_t port, Mail_TLSMode mode);
 Mail_OpResult IMAP_Disconnect(IMAP_Client *client);
 Mail_OpResult IMAP_Login(IMAP_Client *client, const char *user, const char *password);
 Mail_OpResult IMAP_Capability(IMAP_Client *client, IMAP_Callback cb, void *ctx);

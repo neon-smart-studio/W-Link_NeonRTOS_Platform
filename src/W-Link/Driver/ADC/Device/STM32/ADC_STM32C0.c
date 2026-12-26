@@ -11,6 +11,71 @@
 
 ADC_HandleTypeDef g_adc[hwADC_Instance_MAX];
 
+/* Driver state is private; the public W-Link API is unchanged.
+ * Initialization/deinitialization remains serialized by the upper layer.
+ * Keep a failed-but-clocked ADC's bus clock until explicit deinit/reset. */
+static volatile bool s_adc_ready[hwADC_Instance_MAX];
+static bool s_adc_clocked[hwADC_Instance_MAX];
+
+static unsigned ADC_ClockGroup(hwADC_Instance inst)
+{
+    switch (inst)
+    {
+#if defined(ADC1_BASE)
+        case hwADC_Instance_1: return 1U;
+#endif
+        default: return 0U;
+    }
+}
+
+static ADC_TypeDef *ADC_GetInstance(hwADC_Instance inst)
+{
+    switch (inst)
+    {
+#if defined(ADC1_BASE)
+        case hwADC_Instance_1: return ADC1;
+#endif
+        default: return 0;
+    }
+}
+
+static void WLink_ADC_EnableBusClock(unsigned group)
+{
+    switch (group)
+    {
+#if defined(ADC1_BASE)
+        case 1U:
+            __HAL_RCC_ADC_CLK_ENABLE();
+            break;
+#endif
+        default: break;
+    }
+}
+
+static void WLink_ADC_DisableBusClock(unsigned group)
+{
+    switch (group)
+    {
+#if defined(ADC1_BASE)
+        case 1U:
+            __HAL_RCC_ADC_CLK_DISABLE();
+            break;
+#endif
+        default: break;
+    }
+}
+
+/* HCLK/4 is deliberately conservative. These parts support a
+ * synchronous conversion clock: do not change RCC peripheral muxes. */
+static HAL_StatusTypeDef ADC_PrepareKernelClock(hwADC_Instance inst)
+{
+    const uint32_t hz = HAL_RCC_GetHCLKFreq();
+    if (hz < 4U || hz > 35000000U * 4U)
+        return HAL_ERROR;
+    g_adc[inst].Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
+    return HAL_OK;
+}
+
 static uint32_t ADC_Channel_To_HAL(hwADC_Channel_Index ch)
 {
     switch (ch)
@@ -31,32 +96,41 @@ static uint32_t ADC_Channel_To_HAL(hwADC_Channel_Index ch)
         case hwADC_Channel_Index_13: return ADC_CHANNEL_13;
         case hwADC_Channel_Index_14: return ADC_CHANNEL_14;
         case hwADC_Channel_Index_15: return ADC_CHANNEL_15;
-        default: return 0;
+        default: return UINT32_MAX;
     }
-}
-
-void ADC1_COMP_IRQHandler(void)
-{
-    HAL_ADC_IRQHandler(&g_adc[hwADC_Instance_1]);
 }
 
 hwADC_OpResult ADC_Instance_Init(hwADC_Instance inst)
 {
-    if (inst >= hwADC_Instance_MAX)
+    if ((unsigned)inst >= (unsigned)hwADC_Instance_MAX)
         return hwADC_InvalidParameter;
 
-    switch (inst)
+    ADC_TypeDef *instance = ADC_GetInstance(inst);
+    if (instance == 0)
+        return hwADC_InvalidParameter;
+    if (s_adc_ready[inst])
+        return hwADC_OK;
+    /* A previous HAL failure may leave ADCAL/ADEN asserted. Do not
+     * start a second initialization over it; explicitly deinit/reset first. */
+    if (s_adc_clocked[inst])
+        return hwADC_HwError;
+
+    g_adc[inst] = (ADC_HandleTypeDef){0};
+    g_adc[inst].Instance = instance;
+
+    HAL_StatusTypeDef status = ADC_PrepareKernelClock(inst);
+    if (status != HAL_OK)
     {
-        case hwADC_Instance_1:
-            __HAL_RCC_ADC_CLK_ENABLE();
-            g_adc[inst].Instance = ADC1;
-            break;
+        g_adc[inst].Instance = 0;
+        return hwADC_HwError;
     }
 
-    g_adc[inst].Init.ClockPrescaler        = ADC_CLOCK_SYNC_PCLK_DIV4;
+    WLink_ADC_EnableBusClock(ADC_ClockGroup(inst));
+    s_adc_clocked[inst] = true;
+
     g_adc[inst].Init.Resolution            = ADC_RESOLUTION_12B;
     g_adc[inst].Init.DataAlign             = ADC_DATAALIGN_RIGHT;
-    g_adc[inst].Init.ScanConvMode          = ADC_SCAN_SEQ_FIXED;
+    g_adc[inst].Init.ScanConvMode          = ADC_SCAN_DISABLE;
     g_adc[inst].Init.EOCSelection          = ADC_EOC_SINGLE_CONV;
     g_adc[inst].Init.LowPowerAutoWait      = DISABLE;
     g_adc[inst].Init.LowPowerAutoPowerOff  = DISABLE;
@@ -69,65 +143,99 @@ hwADC_OpResult ADC_Instance_Init(hwADC_Instance inst)
     g_adc[inst].Init.SamplingTimeCommon1   = ADC_SAMPLETIME_160CYCLES_5;
     g_adc[inst].Init.SamplingTimeCommon2   = ADC_SAMPLETIME_160CYCLES_5;
 
-    if (HAL_ADC_Init(&g_adc[inst]) != HAL_OK)
+    g_adc[inst].Init.NbrOfConversion = 1U;
+#if defined(ADC_TRIGGER_FREQ_HIGH)
+    g_adc[inst].Init.TriggerFrequencyMode = ADC_TRIGGER_FREQ_HIGH;
+#endif
+
+    status = HAL_ADC_Init(&g_adc[inst]);
+    if (status != HAL_OK)
         return hwADC_HwError;
 
-    if (HAL_ADCEx_Calibration_Start(&g_adc[inst]) != HAL_OK)
+    status = HAL_ADCEx_Calibration_Start(&g_adc[inst]);
+    if (status != HAL_OK)
         return hwADC_HwError;
 
+    s_adc_ready[inst] = true;
     return hwADC_OK;
 }
 
 hwADC_OpResult ADC_Instance_DeInit(hwADC_Instance inst)
 {
-    if (inst >= hwADC_Instance_MAX)
+    if ((unsigned)inst >= (unsigned)hwADC_Instance_MAX ||
+        ADC_GetInstance(inst) == 0)
         return hwADC_InvalidParameter;
 
-    HAL_ADC_DeInit(&g_adc[inst]);
+    if (!s_adc_clocked[inst])
+        return hwADC_OK;
 
-    switch (inst)
-    {
-        case hwADC_Instance_1:
-            __HAL_RCC_ADC_CLK_DISABLE();
-            break;
-    }
+    /* Disable this IRQ dispatch before the peripheral is deinitialized. */
+    s_adc_ready[inst] = false;
+    HAL_StatusTypeDef status = HAL_ADC_DeInit(&g_adc[inst]);
+    if (status != HAL_OK)
+        return hwADC_HwError;
 
+    unsigned group = ADC_ClockGroup(inst);
+    s_adc_clocked[inst] = false;
+    g_adc[inst].Instance = 0;
+
+    /* Do not gate a shared ADC12/ADC34/ADC345 clock with a live peer. */
+    for (unsigned i = 0U; i < (unsigned)hwADC_Instance_MAX; ++i)
+        if (s_adc_clocked[i] && ADC_ClockGroup((hwADC_Instance)i) == group)
+            return hwADC_OK;
+
+    WLink_ADC_DisableBusClock(group);
     return hwADC_OK;
 }
 
 hwADC_OpResult ADC_ConfigChannel(hwADC_Instance inst, hwADC_Channel_Index ch)
 {
-    if (inst >= hwADC_Instance_MAX)
+    if ((unsigned)inst >= (unsigned)hwADC_Instance_MAX ||
+        (unsigned)ch >= (unsigned)hwADC_Channel_Index_MAX ||
+        ADC_GetInstance(inst) == 0)
         return hwADC_InvalidParameter;
-
-    if (ch >= hwADC_Channel_Index_MAX)
-        return hwADC_InvalidParameter;
-
-    ADC_HandleTypeDef *hadc = &g_adc[inst];
+    if (!s_adc_ready[inst])
+        return hwADC_HwError;
 
     ADC_ChannelConfTypeDef cfg = {0};
     cfg.Channel      = ADC_Channel_To_HAL(ch);
+    if (cfg.Channel == UINT32_MAX)
+        return hwADC_InvalidParameter;
     cfg.Rank         = ADC_REGULAR_RANK_1;
     cfg.SamplingTime = ADC_SAMPLINGTIME_COMMON_1;
 
-    if (HAL_ADC_ConfigChannel(hadc, &cfg) != HAL_OK)
+    if (HAL_ADC_ConfigChannel(&g_adc[inst], &cfg) != HAL_OK)
         return hwADC_HwError;
 
     return hwADC_OK;
 }
 
+#define WLINK_ADC_IRQ_HANDLER ADC1_IRQHandler
+#define WLINK_ADC_IRQ_NUMBER ADC1_IRQn
+
+#if defined(ADC1_BASE)
+void WLINK_ADC_IRQ_HANDLER(void)
+{
+#if defined(ADC1_BASE)
+    if (s_adc_ready[hwADC_Instance_1])
+        HAL_ADC_IRQHandler(&g_adc[hwADC_Instance_1]);
+#endif
+}
+#endif
+
 void ADC_NVIC_Init(void)
 {
-    HAL_NVIC_SetPriority(ADC1_IRQn,
-                         ADC_IRQ_NVIC_PRIORITY,
-                         ADC_IRQ_NVIC_SUB_PRIORITY);
-
-    HAL_NVIC_EnableIRQ(ADC1_IRQn);
+#if defined(ADC1_BASE)
+    HAL_NVIC_SetPriority(WLINK_ADC_IRQ_NUMBER, ADC_IRQ_NVIC_PRIORITY, ADC_IRQ_NVIC_SUB_PRIORITY);
+    HAL_NVIC_EnableIRQ(WLINK_ADC_IRQ_NUMBER);
+#endif
 }
 
 void ADC_NVIC_DeInit(void)
 {
-    HAL_NVIC_DisableIRQ(ADC1_IRQn);
+#if defined(ADC1_BASE)
+    HAL_NVIC_DisableIRQ(WLINK_ADC_IRQ_NUMBER);
+#endif
 }
 
-#endif
+#endif // STM32C0
